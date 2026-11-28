@@ -1,9 +1,14 @@
 import SwiftUI
 
-/// Minimal recording screen: preview, Record, lens toggle, pinch-zoom, status.
+/// Minimal recording screen: preview, Record, lens toggle, pinch-zoom, status,
+/// hub connection state and the device label.
 struct CameraView: View {
+    @ObservedObject var hub: HubClient
     @StateObject private var camera = CameraController()
     @State private var pinchBaseZoom: CGFloat?
+    @State private var editingLabel = false
+    @State private var labelDraft = ""
+    @State private var labelError: String?
 
     var body: some View {
         ZStack {
@@ -23,6 +28,18 @@ struct CameraView: View {
             }
         }
         .onAppear { camera.start() }
+        .onChange(of: camera.isSessionReady) { _, ready in
+            if ready { hub.start(camera: camera) }
+        }
+        .alert("Device label", isPresented: $editingLabel) {
+            TextField("iphone17", text: $labelDraft)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+            Button("Save") { labelError = hub.setLabel(labelDraft) }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("The name the hub knows this phone by (used in session file names from Story 1.4). a-z, 0-9, _ and -, up to 32 characters.")
+        }
         .statusBarHidden()
     }
 
@@ -47,6 +64,7 @@ struct CameraView: View {
                         .foregroundStyle(.yellow)
                         .multilineTextAlignment(.center)
                 }
+                hubLine
             }
             .font(.footnote.monospacedDigit())
             .foregroundStyle(.white)
@@ -69,6 +87,56 @@ struct CameraView: View {
             }
         }
         .padding()
+    }
+
+    /// Hub connection state plus the label control (tap to edit).
+    @ViewBuilder
+    private var hubLine: some View {
+        HStack(spacing: 8) {
+            Label(hub.statusText, systemImage: hubIcon)
+                .foregroundStyle(hubColor)
+            Button {
+                labelDraft = hub.label
+                labelError = nil
+                editingLabel = true
+            } label: {
+                Label(hub.label, systemImage: "pencil")
+                    .foregroundStyle(.white)
+            }
+            .accessibilityLabel("Edit device label \(hub.label)")
+        }
+        if let error = hub.identityError {
+            Text(error)
+                .foregroundStyle(.red)
+                .multilineTextAlignment(.center)
+        }
+        if let error = hub.lastError, hub.status != .permissionDenied {
+            Text(error)
+                .foregroundStyle(.orange)
+                .multilineTextAlignment(.center)
+        }
+        if let labelError {
+            Text(labelError)
+                .foregroundStyle(.red)
+                .multilineTextAlignment(.center)
+        }
+    }
+
+    private var hubIcon: String {
+        switch hub.status {
+        case .connected: return "wifi"
+        case .permissionDenied: return "wifi.exclamationmark"
+        case .waitingForCamera: return "camera"
+        case .searching, .reconnecting: return "wifi.slash"
+        }
+    }
+
+    private var hubColor: Color {
+        switch hub.status {
+        case .connected: return .green
+        case .permissionDenied: return .red
+        case .waitingForCamera, .searching, .reconnecting: return .yellow
+        }
     }
 
     @ViewBuilder

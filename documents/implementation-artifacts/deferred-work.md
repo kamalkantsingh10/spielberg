@@ -19,3 +19,6 @@
 - source_spec: `documents/implementation-artifacts/spec-1-2-hub-daemon-accepts-nodes.md`
   summary: Session state machine needs ARMED → idle (cancel) and a COLLECTING failure/retry edge.
   evidence: The transition table has no exit from ARMED except starting, and no way out of a stuck collection. Address in Story 1.4 (create/cancel) and 1.7 (collection).
+- source_spec: `documents/implementation-artifacts/spec-1-3-iphone-joins-hub.md`
+  summary: Add a check that the capabilities.report the Swift code actually produces passes protocol/ schemas (not only the hand-written example).
+  evidence: test_capabilities_fixture.py validates a static JSON file. A Swift-side rename or type change would pass tests and fail only on the device. Mitigated by replacing the fixture with the real on-device report.

@@ -30,6 +30,8 @@ final class CameraController: NSObject, ObservableObject, @unchecked Sendable {
     @Published private(set) var switchOverFactor: CGFloat = 2
     /// Real zoom stops the hardware reports (lens switches and sensor crops), ascending.
     @Published private(set) var zoomStops: [CGFloat] = []
+    /// True once the session is configured and running (the hub link starts then).
+    @Published private(set) var isSessionReady = false
 
     let session = AVCaptureSession()
 
@@ -195,6 +197,7 @@ final class CameraController: NSObject, ObservableObject, @unchecked Sendable {
             self.uiDevice = device
             self.observeZoom(of: device)
             self.makeRotationCoordinatorIfReady()
+            self.isSessionReady = true
         }
     }
 
@@ -254,6 +257,32 @@ final class CameraController: NSObject, ObservableObject, @unchecked Sendable {
         guard minFrameDuration.isValid, minFrameDuration.value > 0 else { return "?" }
         let fps = Double(minFrameDuration.timescale) / Double(minFrameDuration.value)
         return fps.rounded() == fps ? String(Int(fps)) : String(format: "%.2f", fps)
+    }
+
+    // MARK: Hub snapshots (read-only)
+
+    /// The `capabilities.report` body for the configured device, delivered on
+    /// main; nil if the session isn't configured yet.
+    func capabilitiesReport(_ completion: @escaping ([String: Any]?) -> Void) {
+        sessionQueue.async {
+            guard self.isConfigured, let device = self.videoDevice else {
+                DispatchQueue.main.async { completion(nil) }
+                return
+            }
+            let body = Capabilities.reportBody(device: device,
+                                               movieOutput: self.movieOutput,
+                                               zoomStops: Self.zoomStops(for: device),
+                                               maxZoom: Self.clampZoom(.greatestFiniteMagnitude, for: device))
+            DispatchQueue.main.async { completion(body) }
+        }
+    }
+
+    /// Whether the movie output is recording right now, delivered on main.
+    func movieOutputIsRecording(_ completion: @escaping (Bool) -> Void) {
+        sessionQueue.async {
+            let recording = self.movieOutput.isRecording
+            DispatchQueue.main.async { completion(recording) }
+        }
     }
 
     // MARK: Preview & rotation (main queue)

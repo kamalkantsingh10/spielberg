@@ -14,6 +14,7 @@ the same change as every implementation it affects.
 | `messages/error.schema.json` | Error reply, wraps the AD-10 shape |
 | `errors.json` | The AD-10 error object `{code, message, device?}` and the list of codes |
 | `http.md` | HTTP routes for binaries (snapshots, clip uploads) |
+| `examples/` | Example frames, e.g. the real iPhone 17 Pro `capabilities.report` captured from the phone on 2026-11-28 (schema-tested in `hub/tests/`) |
 
 Schemas are JSON Schema 2020-12 and reference each other by `$id`
 (`https://spielberg.local/protocol/...`; nothing is fetched, the hub loads them from disk).

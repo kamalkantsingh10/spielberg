@@ -2,9 +2,10 @@
 title: 'Story 1.3: The iPhone joins the hub and reports what it really can do'
 type: 'feature'
 created: '2026-11-28'
-status: 'in-progress'
+status: 'done'
 route: 'dispatch'
 review_loop_iteration: 0
+baseline_commit: '888cf06eca35a45745c23cf8650c5d1518206e50'
 context:
   - '{project-root}/documents/implementation-artifacts/epic-1-context.md'
   - '{project-root}/protocol/README.md'
@@ -76,13 +77,13 @@ context:
 ## Tasks & Acceptance
 
 **Execution:**
-- [ ] `ios/Sources/Spielberg/Identity.swift` -- Keychain-backed `node_id` and `label` (get-or-create).
-- [ ] `ios/Sources/Spielberg/Capabilities.swift` -- builds the `capabilities.report` body from the configured device (AD-9 rules above).
-- [ ] `ios/Sources/Spielberg/HubClient.swift` -- `ObservableObject`: NWBrowser discovery, WebSocket, handshake, reconnect with backoff, published status, permission-denied detection.
-- [ ] `ios/Sources/Spielberg/CameraController.swift` + `CameraView.swift` + `SpielbergApp.swift` -- wire HubClient after camera setup; show the hub status line and the label control.
-- [ ] `hub/tools/list_devices.py` -- a small MCP client that prints `list_devices` and the latest `get_events` as JSON (dev aid).
-- [ ] `hub/tests/test_capabilities_fixture.py` + `protocol/examples/iphone17pro.capabilities.json` -- an example report in the shape the iOS code produces, validated against the schema.
-- [ ] `ios/README.md` -- the hub connection section and the label edit.
+- [x] `ios/Sources/Spielberg/Identity.swift` -- Keychain-backed `node_id` and `label` (get-or-create).
+- [x] `ios/Sources/Spielberg/Capabilities.swift` -- builds the `capabilities.report` body from the configured device (AD-9 rules above).
+- [x] `ios/Sources/Spielberg/HubClient.swift` -- `ObservableObject`: NWBrowser discovery, WebSocket, handshake, reconnect with backoff, published status, permission-denied detection.
+- [x] `ios/Sources/Spielberg/CameraController.swift` + `CameraView.swift` + `SpielbergApp.swift` -- wire HubClient after camera setup; show the hub status line and the label control.
+- [x] `hub/tools/list_devices.py` -- a small MCP client that prints `list_devices` and the latest `get_events` as JSON (dev aid).
+- [x] `hub/tests/test_capabilities_fixture.py` + `protocol/examples/iphone17pro.capabilities.json` -- an example report in the shape the iOS code produces, validated against the schema.
+- [x] `ios/README.md` -- the hub connection section and the label edit.
 
 **Acceptance Criteria:**
 - Given the hub running (`uv run spielberg-hub`) and the phone on the same Wi-Fi, when the app launches and local-network permission is allowed, then `hub/tools/list_devices.py` shows `iphone17` with `model: iPhone18,1`, three rear lenses (ultra_wide, wide, telephoto) and stops including 0.5, 1, 2, 4 and 8.
@@ -96,9 +97,38 @@ context:
   - `formats.fps` comes from standard rates intersected with the format ranges.
   - Permission denied is detected via -65570.
 
+- **On-device verification (2026-11-28):**
+  - The iPhone 17 Pro found the hub via mDNS and connected; ufw didn't block the LAN.
+  - `list_devices` showed iphone17 / iPhone18,1 with lenses 0.5/1/4 (ultra_wide, wide, telephoto), zoom 0.5–64.56 with stops [0.5,1,2,4,8], 4K at 24/25/30/60, all three locks, and the built-in mic.
+  - After deleting and reinstalling the app, node_id 6a350a5e-… was unchanged and the hub still listed a single entry.
+  - The real report replaced the hand-written fixture.
+- **Review patches:** 9 applied. The hub suite (28 tests) passes, and the iOS build is clean.
+
 ## Spec Change Log
 
 ## Review Triage Log
+
+Pass 1 (BH = blind hunter, ECH = edge-case hunter, VG = verification gap):
+
+| Finding | Verdict | Route |
+|---|---|---|
+| No hello.ack deadline, so the link hangs half-open (ECH) | medium | Patch |
+| Backoff reset and "connected" before the hub accepts the report (ECH x2) | medium | Patch |
+| Permission denial in resolve() still retries every 10 s (BH) | medium | Patch (spec violation) |
+| Always resolves services.first (BH, ECH) | medium | Patch |
+| Keychain read/write failure silently changes node_id (BH, ECH) | medium | Patch (reinstall AC) |
+| Hub link gated on camera; shows "searching" forever (BH, ECH) | low | Patch (status text) |
+| permissionDenied overwritten by setLabel; stale lastError; stale "connected" on foreground (ECH, BH) | low | Patch |
+| Label: trailing newline passes ICU `$`; no lowercasing (VG, BH) | low | Patch |
+| Comments and docs overstate (codecs probed, label in file names, ports, example "schema-tested") (BH, ECH, VG) | low | Patch (docs) |
+| Swift-produced report never checked against the schema (VG, BH) | medium | Deferred. Mitigation: the fixture is replaced by the real on-device report after the phone test. |
+| HubClient handshake and backoff not unit-tested (VG) | low | Rejected: no iOS test harness on Linux (keep it light); manual checklist |
+| Fatal hub errors retried forever (BH) | low | Rejected: a 10 s backoff is harmless |
+| recording_state sent only at hello (BH) | false | Spec scope: status updates come with recording in 1.4 |
+| Lens list assumes constituent order (BH) | low | Rejected; verified by the real report on the device |
+| Formats may include photo sizes; formats could be empty (BH, ECH) | low | Rejected: the hub ignores unrequested sizes, and an empty list is unrealistic |
+| weak camera nil (ECH) | low | Rejected: the camera lives as long as the app |
+| list_devices.py error handling (BH, ECH) | low | Rejected: dev aid |
 
 ## Verification
 

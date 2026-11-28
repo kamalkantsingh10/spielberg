@@ -1,0 +1,242 @@
+{
+  "v": "1.0",
+  "type": "capabilities.report",
+  "id": "2",
+  "timestamp_source": "capture_session_clock",
+  "model": "iPhone18,1",
+  "formats": [
+    {
+      "codecs": [
+        "hevc",
+        "h264"
+      ],
+      "fps": [
+        24,
+        25,
+        30
+      ],
+      "height": 3024,
+      "width": 4032
+    },
+    {
+      "fps": [
+        24,
+        25,
+        30,
+        60
+      ],
+      "codecs": [
+        "hevc",
+        "h264"
+      ],
+      "height": 2160,
+      "width": 3840
+    },
+    {
+      "height": 2448,
+      "width": 3264,
+      "fps": [
+        24,
+        25,
+        30
+      ],
+      "codecs": [
+        "hevc",
+        "h264"
+      ]
+    },
+    {
+      "fps": [
+        24,
+        25,
+        30
+      ],
+      "width": 2592,
+      "codecs": [
+        "hevc",
+        "h264"
+      ],
+      "height": 1944
+    },
+    {
+      "height": 1440,
+      "fps": [
+        24,
+        25,
+        30,
+        60
+      ],
+      "codecs": [
+        "hevc",
+        "h264"
+      ],
+      "width": 1920
+    },
+    {
+      "fps": [
+        24,
+        25,
+        30,
+        60
+      ],
+      "width": 1920,
+      "codecs": [
+        "hevc",
+        "h264"
+      ],
+      "height": 1080
+    },
+    {
+      "width": 1440,
+      "height": 1080,
+      "fps": [
+        24,
+        25,
+        30,
+        60
+      ],
+      "codecs": [
+        "hevc",
+        "h264"
+      ]
+    },
+    {
+      "codecs": [
+        "hevc",
+        "h264"
+      ],
+      "height": 720,
+      "width": 1280,
+      "fps": [
+        24,
+        25,
+        30,
+        60
+      ]
+    },
+    {
+      "height": 768,
+      "fps": [
+        24,
+        25,
+        30,
+        60
+      ],
+      "codecs": [
+        "hevc",
+        "h264"
+      ],
+      "width": 1024
+    },
+    {
+      "codecs": [
+        "hevc",
+        "h264"
+      ],
+      "width": 960,
+      "height": 540,
+      "fps": [
+        24,
+        25,
+        30,
+        60
+      ]
+    },
+    {
+      "fps": [
+        24,
+        25,
+        30,
+        60
+      ],
+      "height": 480,
+      "codecs": [
+        "hevc",
+        "h264"
+      ],
+      "width": 640
+    },
+    {
+      "codecs": [
+        "hevc",
+        "h264"
+      ],
+      "height": 360,
+      "fps": [
+        24,
+        25,
+        30,
+        60
+      ],
+      "width": 480
+    },
+    {
+      "codecs": [
+        "hevc",
+        "h264"
+      ],
+      "width": 352,
+      "height": 288,
+      "fps": [
+        24,
+        25,
+        30,
+        60
+      ]
+    },
+    {
+      "width": 192,
+      "codecs": [
+        "hevc",
+        "h264"
+      ],
+      "height": 144,
+      "fps": [
+        24,
+        25,
+        30,
+        60
+      ]
+    }
+  ],
+  "audio_inputs": [
+    {
+      "name": "iPhone Microphone",
+      "id": "Built-In Microphone"
+    }
+  ],
+  "zoom": {
+    "max": 64.56,
+    "stops": [
+      0.5,
+      1,
+      2,
+      4,
+      8
+    ],
+    "min": 0.5
+  },
+  "device_clock": "host_time",
+  "lenses": [
+    {
+      "kind": "ultra_wide",
+      "id": "ultra_wide",
+      "zoom_factor": 0.5
+    },
+    {
+      "zoom_factor": 1,
+      "kind": "wide",
+      "id": "wide"
+    },
+    {
+      "id": "telephoto",
+      "zoom_factor": 4,
+      "kind": "telephoto"
+    }
+  ],
+  "locks": [
+    "focus",
+    "exposure",
+    "white_balance"
+  ]
+}

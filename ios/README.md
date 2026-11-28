@@ -3,7 +3,8 @@
 A minimal SwiftUI and AVFoundation camera app, built on Linux with
 [xtool](https://github.com/xtool-org/xtool). It records 4K/30 HEVC with AAC
 audio and switches between the ultra-wide and wide lens mid-recording without
-cutting the file. Story 1.1 has no networking.
+cutting the file. Since Story 1.3 it also joins the Spielberg hub on the LAN
+and reports what its camera can really do.
 
 ## Build and run
 
@@ -43,6 +44,53 @@ phone under Settings → General → VPN & Device Management.
   the background stops the recording and finalizes the file
   ("recording stopped: interrupted").
 
+## Hub connection
+
+On launch, once the camera is configured, the app looks for the hub over mDNS
+(`_spielberg._tcp`), connects to `ws://<host>:<port>/node` and does the
+handshake from [`../protocol/`](../protocol/README.md): `hello` (with its
+`node_id`, label and whether it is recording), `hello.ack`, then a
+`capabilities.report` probed from the camera (lenses, zoom range and stops,
+formats with fps and codecs, locks, audio inputs). The code lives in
+`HubClient.swift` (networking), `Capabilities.swift` (the report) and
+`Identity.swift` (Keychain).
+
+The top label shows the link state:
+
+| Shown | Meaning |
+| --- | --- |
+| `waiting for camera` | The camera is not configured yet (or failed/denied); the hub link starts after it. |
+| `searching` | No hub found yet. It connects as soon as one appears. |
+| `connected · <hub ip>` | Handshake done and the hub kept the link after the report; it lists this phone. |
+| `reconnecting` | The link dropped. Retries with backoff (1, 2, 4, 8, 10 s…). |
+| `network permission denied` | Local Network is off for Spielberg. Turn it on in Settings → Privacy & Security → Local Network, then come back to the app. |
+
+A rejection from the hub (an `error` frame) or a link failure shows in orange
+under the state, for example `UNSUPPORTED: ...`; a Keychain problem with the
+`node_id` shows in red (`identity not saved: <status>`). A dropped link never
+stops the camera or a recording.
+
+Ports: 8765 is the phone WebSocket (open it in the firewall for the LAN); 8766
+is the MCP endpoint, bound to `127.0.0.1` only.
+
+Check it from the hub machine (the firewall must allow port 8765 from the LAN):
+
+```sh
+cd hub
+uv run spielberg-hub                      # terminal 1
+uv run python tools/list_devices.py       # terminal 2: devices + latest events as JSON
+```
+
+### Identity and label
+
+The `node_id` (a UUIDv4) is created on first launch and, like the label, kept in
+the Keychain, so it survives `xtool dev` reinstalls and re-signs. The label
+(default `iphone17`) is the name the hub knows this phone by (used in session
+file names from Story 1.4). Tap the pencil button next to the hub state to
+change it. Input is trimmed and lower-cased, then must match
+`^[a-z0-9][a-z0-9_-]{0,31}$` (letters, digits, `_` and `-`, up to 32
+characters), otherwise it is rejected with a message. A new label reconnects to the hub right away.
+
 ## Getting clips off the phone
 
 Clips are saved as `Documents/clip_YYYYMMDD-HHMMSS.mov`. In the Files app, open
@@ -80,7 +128,7 @@ What we know from the first build and install (2026-11-28):
 - **Install:** `xtool dev` signed the app and installed it on the iPhone 17
   over USB with no workarounds.
 
-Still to check by hand on the phone:
+Still to check by hand on the phone (Story 1.1):
 
 - [ ] The app launches and asks for camera and mic permission once.
 - [ ] The lens toggle and pinch mid-recording give one continuous clip with
@@ -92,3 +140,12 @@ Still to check by hand on the phone:
 - [ ] The clips show up in the Files app.
 - [ ] A phone call or backgrounding the app stops the recording and finalizes
       the file.
+
+Still to check by hand on the phone (Story 1.3):
+
+- [ ] With the hub running, `tools/list_devices.py` shows `iphone17`,
+      `model: iPhone18,1`, ultra_wide/wide/telephoto and stops 0.5, 1, 2, 4, 8.
+- [ ] After `xtool dev` reinstalls the app, the `node_id` is unchanged.
+- [ ] Stopping the hub shows `reconnecting`; restarting it reconnects, and a
+      recording in progress keeps going.
+- [ ] With Local Network turned off, the app shows `network permission denied`.
