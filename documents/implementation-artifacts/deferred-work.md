@@ -31,3 +31,6 @@
 - source_spec: none
   summary: Next phase (Kamal, 2026-11-28): a motorised pan/tilt head driven by the hub, so the agent can frame off-centre, not just zoom.
   evidence: Zoom only crops around the centre, so composition is limited to tightness. Explicitly out of scope for the current phase.
+- source_spec: none
+  summary: Kamal is considering replacing the Android phones (Epic 3 Redmi/Samsung) with a PoE IP camera (4K IMX415, 36x motorised zoom with AF, ONVIF + RTSP H.265) driven by a hub-side "IP camera node" adapter.
+  evidence: Proposed 2026-11-28. Before replanning Epic 3, probe the real camera over ONVIF: fps at 4K (many IMX415 boards do only 15-20 fps), bitrate cap, ONVIF zoom speed (ContinuousMove velocity), autofocus behaviour while zooming. Waiting on Kamal for the camera's IP and credentials.
