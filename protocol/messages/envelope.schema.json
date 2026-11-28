@@ -1,0 +1,25 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://spielberg.local/protocol/messages/envelope.schema.json",
+  "title": "Message envelope",
+  "description": "Every hub-node message is a JSON text frame carrying v, type and id (AD-5). Receivers check the major version before anything else.",
+  "type": "object",
+  "required": ["v", "type", "id"],
+  "properties": {
+    "v": {
+      "type": "string",
+      "pattern": "^[0-9]+\\.[0-9]+$",
+      "description": "Protocol version \"MAJOR.MINOR\". The hub supports major 1."
+    },
+    "type": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9_]*(\\.[a-z][a-z0-9_]*)*$",
+      "description": "Lower-case, dotted noun.verb (e.g. hello.ack, capabilities.report) or a single word (hello, error)."
+    },
+    "id": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Message id. Replies (hello.ack, error) carry the id of the message they answer."
+    }
+  }
+}

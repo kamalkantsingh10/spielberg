@@ -12,3 +12,8 @@ _bmad/render/
 xtool/
 *.ipa
 .swiftpm/
+
+# Python / uv
+.venv/
+__pycache__/
+.pytest_cache/

@@ -1,0 +1,39 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://spielberg.local/protocol/messages/hello.schema.json",
+  "title": "hello (node -> hub)",
+  "description": "The first frame a node sends after the WebSocket opens.",
+  "allOf": [{ "$ref": "envelope.schema.json" }],
+  "type": "object",
+  "required": ["v", "type", "id", "node_id", "label", "app_version", "recording_state"],
+  "additionalProperties": false,
+  "properties": {
+    "v": true,
+    "type": { "const": "hello" },
+    "id": true,
+    "node_id": {
+      "type": "string",
+      "format": "uuid",
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+      "description": "UUIDv4 persisted on first launch (AD-12), lower-case."
+    },
+    "label": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
+      "description": "User-set device label used in file names, e.g. iphone17."
+    },
+    "app_version": { "type": "string", "minLength": 1 },
+    "recording_state": {
+      "type": "object",
+      "description": "What the node is recording right now (AD-13), so the hub can reconcile after a reconnect.",
+      "required": ["recording"],
+      "additionalProperties": false,
+      "properties": {
+        "recording": { "type": "boolean" },
+        "session_id": { "type": ["string", "null"], "pattern": "^[0-9]{8}-[0-9]{6}$" },
+        "segment_index": { "type": ["integer", "null"], "minimum": 1 },
+        "part": { "type": ["integer", "null"], "minimum": 1 }
+      }
+    }
+  }
+}

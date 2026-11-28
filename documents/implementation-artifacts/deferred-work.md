@@ -7,3 +7,15 @@
 - source_spec: `documents/implementation-artifacts/spec-1-1-iphone-camera-app-4k-lens-switch.md`
   summary: Add a free-space check before recording and a thermal-state warning for long 4K takes.
   evidence: 4K HEVC is about 0.4 GB per minute, and nothing checks the disk or the heat. This belongs with Epic 4 health reporting.
+- source_spec: `documents/implementation-artifacts/spec-1-2-hub-daemon-accepts-nodes.md`
+  summary: Add a handshake timeout and a heartbeat/idle timeout on /node so half-open or vanished phones are marked offline (DEVICE_OFFLINE).
+  evidence: A socket that sends hello and then nothing, or a phone that drops off Wi-Fi uncleanly, stays connected indefinitely. AD-13 heartbeat (Epic 4).
+- source_spec: `documents/implementation-artifacts/spec-1-2-hub-daemon-accepts-nodes.md`
+  summary: Make get_events cursors survive a hub restart (boot id, or a persisted seq).
+  evidence: The EventLog is in memory and seq restarts at 1, so an agent holding since_seq=57 silently gets []. Ties to AD-13 hub-restart recovery (Epic 4).
+- source_spec: `documents/implementation-artifacts/spec-1-2-hub-daemon-accepts-nodes.md`
+  summary: Refresh the mDNS advertisement when LAN addresses change or appear after start, and skip VPN interfaces (wg*, tun*, zt*).
+  evidence: The Advertiser reads addresses once. Under the systemd user unit at login, Wi-Fi may not be up yet. Check in Story 1.3 with the real phone.
+- source_spec: `documents/implementation-artifacts/spec-1-2-hub-daemon-accepts-nodes.md`
+  summary: Session state machine needs ARMED → idle (cancel) and a COLLECTING failure/retry edge.
+  evidence: The transition table has no exit from ARMED except starting, and no way out of a stuck collection. Address in Story 1.4 (create/cancel) and 1.7 (collection).

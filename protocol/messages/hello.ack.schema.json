@@ -1,0 +1,17 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://spielberg.local/protocol/messages/hello.ack.schema.json",
+  "title": "hello.ack (hub -> node)",
+  "description": "The hub's reply to a valid hello. Carries the hello's id. The node then sends capabilities.report.",
+  "allOf": [{ "$ref": "envelope.schema.json" }],
+  "type": "object",
+  "required": ["v", "type", "id", "hub_version", "hub_ns"],
+  "additionalProperties": false,
+  "properties": {
+    "v": true,
+    "type": { "const": "hello.ack" },
+    "id": true,
+    "hub_version": { "type": "string", "description": "Hub software version." },
+    "hub_ns": { "type": "integer", "description": "Hub CLOCK_MONOTONIC in ns when the ack was sent (AD-7)." }
+  }
+}

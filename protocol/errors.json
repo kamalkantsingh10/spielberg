@@ -1,0 +1,29 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://spielberg.local/protocol/errors.json",
+  "title": "Spielberg error (AD-10)",
+  "description": "The one error shape used by every wire reply and every MCP tool: {code, message, device?}. New codes are added here first (AD-5).",
+  "type": "object",
+  "required": ["code", "message"],
+  "additionalProperties": false,
+  "properties": {
+    "code": { "$ref": "#/$defs/code" },
+    "message": { "type": "string", "minLength": 1 },
+    "device": { "type": "string", "description": "node_id or label of the device the error concerns, when there is one" }
+  },
+  "$defs": {
+    "code": {
+      "type": "string",
+      "oneOf": [
+        { "const": "USER_PAUSED", "description": "The user holds a keypad pause; agent start/resume is refused until a keypad resume." },
+        { "const": "UNSUPPORTED", "description": "The request is outside what the protocol version, the capability report or the device supports." },
+        { "const": "DEVICE_OFFLINE", "description": "The device is not connected, or missed its heartbeat." },
+        { "const": "INVALID_STATE", "description": "The call is not allowed in the current session or recording state." },
+        { "const": "STORAGE_LOW", "description": "Storage on a phone or the hub is too low for the planned duration." },
+        { "const": "BATTERY_LOW", "description": "Battery is low and not charging." },
+        { "const": "SIGNING_EXPIRING", "description": "The iOS provisioning profile expires inside the planned window." },
+        { "const": "PERMISSION_DENIED", "description": "An OS permission (camera, microphone, local network) is denied." }
+      ]
+    }
+  }
+}

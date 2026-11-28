@@ -1,0 +1,228 @@
+"""Device registry and the per-connection handshake.
+
+Frames arrive here already JSON-decoded and schema-validated by the adapter. The core owns
+the rules: which major version is supported, which frame must come when, and what the
+registry holds. A device is listed only after a valid hello *and* a valid capabilities.report;
+it is marked disconnected (never deleted) when its socket closes.
+"""
+
+from __future__ import annotations
+
+import copy
+from dataclasses import dataclass, field
+from enum import StrEnum
+from typing import Any
+
+from . import events as ev
+from .errors import INVALID_STATE, UNSUPPORTED, HubError
+from .events import EventLog
+from .ports import Clock
+
+SUPPORTED_MAJOR = 1
+PROTOCOL_VERSION = f"{SUPPORTED_MAJOR}.0"
+
+ENVELOPE_KEYS = frozenset({"v", "type", "id"})
+
+
+def check_major(v: Any) -> None:
+    """Raise UNSUPPORTED unless `v` is a "MAJOR.MINOR" string with a supported major."""
+    if not isinstance(v, str):
+        raise HubError(UNSUPPORTED, f"protocol version must be a \"MAJOR.MINOR\" string, got {v!r}")
+    major, _, minor = v.partition(".")
+    if not (major.isdigit() and minor.isdigit()):
+        raise HubError(UNSUPPORTED, f"protocol version must be \"MAJOR.MINOR\", got {v!r}")
+    if int(major) != SUPPORTED_MAJOR:
+        raise HubError(
+            UNSUPPORTED, f"protocol major {int(major)} is not supported (hub speaks {SUPPORTED_MAJOR}.x)"
+        )
+
+
+@dataclass
+class Device:
+    node_id: str
+    label: str
+    app_version: str
+    recording_state: dict[str, Any]
+    capabilities: dict[str, Any]
+    connected: bool
+    first_seen_hub_ns: int
+    last_connected_hub_ns: int
+    last_disconnected_hub_ns: int | None = None
+    peer: str | None = None
+    # Identifies the live connection, so a stale socket closing can't mark a reconnected device offline.
+    conn_token: int | None = field(default=None, repr=False)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "node_id": self.node_id,
+            "label": self.label,
+            "app_version": self.app_version,
+            "model": self.capabilities.get("model"),
+            "connected": self.connected,
+            "peer": self.peer,
+            "recording_state": copy.deepcopy(self.recording_state),
+            "capabilities": copy.deepcopy(self.capabilities),
+            "first_seen_hub_ns": self.first_seen_hub_ns,
+            "last_connected_hub_ns": self.last_connected_hub_ns,
+            "last_disconnected_hub_ns": self.last_disconnected_hub_ns,
+        }
+
+
+class Phase(StrEnum):
+    AWAIT_HELLO = "await_hello"
+    AWAIT_CAPABILITIES = "await_capabilities"
+    READY = "ready"
+    CLOSED = "closed"
+
+
+class DeviceRegistry:
+    """Devices keyed by node_id."""
+
+    def __init__(self, clock: Clock, events: EventLog, hub_version: str = "0") -> None:
+        self._clock = clock
+        self._events = events
+        self._devices: dict[str, Device] = {}
+        self._next_token = 1
+        self.hub_version = hub_version
+
+    def list(self) -> list[Device]:
+        return list(self._devices.values())
+
+    def get(self, node_id: str) -> Device | None:
+        return self._devices.get(node_id)
+
+    def open_connection(self, peer: str | None = None) -> NodeConnection:
+        token = self._next_token
+        self._next_token += 1
+        return NodeConnection(self, token, peer)
+
+    # --- called by NodeConnection ---------------------------------------------------------
+
+    def _register(self, token: int, peer: str | None, hello: dict[str, Any], caps: dict[str, Any]) -> Device:
+        now = self._clock.monotonic_ns()
+        # The report body as validated against protocol/, minus the envelope (AD-5: no field list here).
+        capabilities = {k: copy.deepcopy(v) for k, v in caps.items() if k not in ENVELOPE_KEYS}
+        node_id = hello["node_id"]
+        device = self._devices.get(node_id)
+        if device is None:
+            device = Device(
+                node_id=node_id,
+                label=hello["label"],
+                app_version=hello["app_version"],
+                recording_state=copy.deepcopy(hello["recording_state"]),
+                capabilities=capabilities,
+                connected=True,
+                first_seen_hub_ns=now,
+                last_connected_hub_ns=now,
+            )
+            self._devices[node_id] = device
+        else:
+            device.label = hello["label"]
+            device.app_version = hello["app_version"]
+            device.recording_state = copy.deepcopy(hello["recording_state"])
+            device.capabilities = capabilities
+            device.connected = True
+            device.last_connected_hub_ns = now
+        device.peer = peer
+        device.conn_token = token
+        self._events.append(
+            ev.CAPABILITIES_RECEIVED, node_id=node_id, label=device.label, capabilities=copy.deepcopy(capabilities)
+        )
+        return device
+
+    def _owns(self, token: int, node_id: str) -> bool:
+        device = self._devices.get(node_id)
+        return device is not None and device.conn_token == token
+
+    def _disconnect(self, token: int, node_id: str, label: str, reason: str) -> None:
+        """Close of a connection that sent a valid hello. Only the live connection changes the entry."""
+        device = self._devices.get(node_id)
+        owns_entry = device is not None and device.conn_token == token
+        if owns_entry:
+            assert device is not None
+            device.connected = False
+            device.conn_token = None
+            device.last_disconnected_hub_ns = self._clock.monotonic_ns()
+        # Tokens only increase, so a larger owning token means a newer connection took over.
+        superseded = device is not None and device.conn_token is not None and device.conn_token > token
+        self._events.append(
+            ev.NODE_DISCONNECTED, node_id=node_id, label=label, reason=reason, superseded=superseded
+        )
+
+    def _reject(self, reason: str, code: str, node_id: str | None, peer: str | None) -> None:
+        self._events.append(ev.NODE_REJECTED, node_id=node_id, peer=peer, code=code, reason=reason)
+
+    def _connected(self, hello: dict[str, Any], peer: str | None) -> None:
+        self._events.append(
+            ev.NODE_CONNECTED,
+            node_id=hello["node_id"],
+            label=hello["label"],
+            app_version=hello["app_version"],
+            peer=peer,
+            recording_state=copy.deepcopy(hello["recording_state"]),
+        )
+
+
+class NodeConnection:
+    """Handshake for one socket: hello -> hello.ack -> capabilities.report -> ready.
+
+    The adapter must call `check_major` on the envelope, validate the frame against its
+    schema, then pass it to `on_frame`. Any HubError means: send the error, call `reject`,
+    close the socket.
+    """
+
+    def __init__(self, registry: DeviceRegistry, token: int, peer: str | None) -> None:
+        self._registry = registry
+        self._token = token
+        self.peer = peer
+        self.phase = Phase.AWAIT_HELLO
+        self.hello: dict[str, Any] | None = None
+
+    @property
+    def node_id(self) -> str | None:
+        return self.hello["node_id"] if self.hello else None
+
+    def on_frame(self, msg: dict[str, Any]) -> dict[str, Any] | None:
+        """Handle one valid frame. Returns a reply message to send, or None."""
+        mtype = msg.get("type")
+        if self.phase is Phase.AWAIT_HELLO:
+            if mtype != "hello":
+                raise HubError(UNSUPPORTED, f"first frame must be hello, got {mtype!r}")
+            self.hello = msg
+            self.phase = Phase.AWAIT_CAPABILITIES
+            self._registry._connected(msg, self.peer)
+            return {
+                "v": PROTOCOL_VERSION,
+                "type": "hello.ack",
+                "id": msg["id"],
+                "hub_version": self._registry.hub_version,
+                "hub_ns": self._registry._clock.monotonic_ns(),
+            }
+        if self.phase is Phase.AWAIT_CAPABILITIES:
+            if mtype != "capabilities.report":
+                raise HubError(UNSUPPORTED, f"second frame must be capabilities.report, got {mtype!r}")
+            assert self.hello is not None
+            self._registry._register(self._token, self.peer, self.hello, msg)
+            self.phase = Phase.READY
+            return None
+        if self.phase is Phase.READY:
+            # Later stories add commands, replies and node events here.
+            assert self.hello is not None
+            if not self._registry._owns(self._token, self.hello["node_id"]):
+                raise HubError(INVALID_STATE, "superseded: a newer connection owns this node_id")
+            if mtype == "capabilities.report":
+                self._registry._register(self._token, self.peer, self.hello, msg)
+                return None
+            raise HubError(UNSUPPORTED, f"message type {mtype!r} is not supported yet")
+        raise HubError(UNSUPPORTED, "connection is closed")
+
+    def reject(self, error: HubError) -> None:
+        """Record a protocol rejection. The adapter closes the socket afterwards."""
+        self._registry._reject(error.message, error.code, self.node_id, self.peer)
+
+    def closed(self, reason: str = "socket closed") -> None:
+        if self.phase is Phase.CLOSED:
+            return
+        if self.hello is not None:
+            self._registry._disconnect(self._token, self.hello["node_id"], self.hello["label"], reason)
+        self.phase = Phase.CLOSED

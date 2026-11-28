@@ -37,3 +37,7 @@ Notes:
 - Watch [xtool #352](https://github.com/xtool-org/xtool/issues/352): an entitlement can be silently left off the App ID.
 
 Lessons from the first build are recorded in `ios/README.md`.
+
+### Hub daemon (Linux)
+
+Python 3.12 and [uv](https://docs.astral.sh/uv/); avahi-daemon running (`avahi-utils` for `avahi-browse`). Run, install and firewall steps are in `hub/README.md`.

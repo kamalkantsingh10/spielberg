@@ -2,9 +2,10 @@
 title: 'Story 1.2: Hub daemon accepts nodes over the shared protocol'
 type: 'feature'
 created: '2026-11-28'
-status: 'draft'
+status: 'done'
 route: 'dispatch'
 review_loop_iteration: 0
+baseline_commit: '984a57438120f8607c92f9dabd02fcc30a1496b8'
 context:
   - '{project-root}/documents/implementation-artifacts/epic-1-context.md'
   - '{project-root}/documents/planning-artifacts/architecture/architecture-spielberg-2026-11-28/ARCHITECTURE-SPINE.md'
@@ -59,18 +60,18 @@ The project is greenfield beyond `ios/` (Story 1.1, unrelated). Versions that re
 ## Tasks & Acceptance
 
 **Execution:**
-- [ ] `protocol/messages/{envelope,hello,hello.ack,capabilities.report,error}.schema.json`, `protocol/errors.json`, `protocol/http.md` (stub listing the AD-4 routes as "to be defined"), `protocol/README.md` -- the wire contract.
-- [ ] `hub/pyproject.toml` -- uv project `spielberg-hub`, Python 3.12, script entry point `spielberg-hub`; dev dependency pytest.
-- [ ] `hub/spielberg/core/{ports.py,registry.py,events.py,session_state.py,errors.py}` -- the pure core: the `Clock` port, the device registry, the event log, the transition table, and the error codes from `protocol/errors.json` (loaded by an adapter and passed in, or mirrored and checked by a test).
-- [ ] `hub/spielberg/adapters/protocol_schemas.py` -- loads and validates frames against `protocol/`.
-- [ ] `hub/spielberg/adapters/nodes/ws.py` -- the Starlette WebSocket `/node`: handshake, validation, feeding the core.
-- [ ] `hub/spielberg/adapters/mcp/server.py` -- MCP Streamable HTTP with stateless `list_devices` and `get_events(since_seq)`.
-- [ ] `hub/spielberg/adapters/discovery.py` -- zeroconf advertisement of `_spielberg._tcp` on `node_port` with TXT `v=1`.
-- [ ] `hub/spielberg/{config.py,app.py,__main__.py}` -- hub.toml loading, the composition root, and both servers in one loop with clean shutdown.
-- [ ] `hub/systemd/spielberg-hub.service` -- a user unit, `After=graphical-session.target`, running `uv run spielberg-hub` from the repo.
-- [ ] `hub/tools/fake_node.py` -- a test client that sends a valid hello and capabilities (iPhone 17 Pro-like stops 0.5/1/2/4/8×), with flags for a bad major and a bad frame.
-- [ ] `hub/tests/` -- core tests (state machine, registry and reconnect, events since_seq, the no-I/O import check) plus one integration test that starts the app on free ports and drives the I/O matrix rows with a WebSocket client and an MCP client.
-- [ ] `hub/README.md` -- run it in the foreground, install the user unit, open the ufw port, and use the fake node.
+- [x] `protocol/messages/{envelope,hello,hello.ack,capabilities.report,error}.schema.json`, `protocol/errors.json`, `protocol/http.md` (stub listing the AD-4 routes as "to be defined"), `protocol/README.md` -- the wire contract.
+- [x] `hub/pyproject.toml` -- uv project `spielberg-hub`, Python 3.12, script entry point `spielberg-hub`; dev dependency pytest.
+- [x] `hub/spielberg/core/{ports.py,registry.py,events.py,session_state.py,errors.py}` -- the pure core: the `Clock` port, the device registry, the event log, the transition table, and the error codes from `protocol/errors.json` (loaded by an adapter and passed in, or mirrored and checked by a test).
+- [x] `hub/spielberg/adapters/protocol_schemas.py` -- loads and validates frames against `protocol/`.
+- [x] `hub/spielberg/adapters/nodes/ws.py` -- the Starlette WebSocket `/node`: handshake, validation, feeding the core.
+- [x] `hub/spielberg/adapters/mcp/server.py` -- MCP Streamable HTTP with stateless `list_devices` and `get_events(since_seq)`.
+- [x] `hub/spielberg/adapters/discovery.py` -- zeroconf advertisement of `_spielberg._tcp` on `node_port` with TXT `v=1`.
+- [x] `hub/spielberg/{config.py,app.py,__main__.py}` -- hub.toml loading, the composition root, and both servers in one loop with clean shutdown.
+- [x] `hub/systemd/spielberg-hub.service` -- a user unit, `After=graphical-session.target`, running `uv run spielberg-hub` from the repo.
+- [x] `hub/tools/fake_node.py` -- a test client that sends a valid hello and capabilities (iPhone 17 Pro-like stops 0.5/1/2/4/8×), with flags for a bad major and a bad frame.
+- [x] `hub/tests/` -- core tests (state machine, registry and reconnect, events since_seq, the no-I/O import check) plus one integration test that starts the app on free ports and drives the I/O matrix rows with a WebSocket client and an MCP client.
+- [x] `hub/README.md` -- run it in the foreground, install the user unit, open the ufw port, and use the fake node.
 
 **Acceptance Criteria:**
 - Given the hub running (`uv run spielberg-hub`), when `avahi-browse -rt _spielberg._tcp` runs, then the service is listed with the node port.
@@ -84,6 +85,34 @@ The project is greenfield beyond `ios/` (Story 1.1, unrelated). Versions that re
 ## Spec Change Log
 
 ## Review Triage Log
+
+Pass 1 patches applied; full suite green after fixes.
+
+Pass 1 (BH = blind hunter, ECH = edge-case hunter, VG = verification gap):
+
+| Finding | Verdict | Evidence / route |
+|---|---|---|
+| Superseded socket re-registers and steals the entry; wrong `superseded` flag (BH, ECH x3, VG) | medium | `_register` sets conn_token unconditionally. Patch. |
+| CAPABILITY_FIELDS hand-copies the schema (BH) | medium | 1.3 adds fields, which would be silently dropped. Patch. |
+| ws.py reply send outside try; send or close raises on a gone peer (BH, ECH x2) | medium | Handler crash on the reject path. Patch. |
+| uvicorn SystemExit bypasses the listener-failed path (VG, ECH) | low | Verified with a busy port: exit 3, no log. Direct fix. Patch, plus test. |
+| No post-hello invalid-frame integration test; `last_seq` never asserted (VG x2) | medium | Pre-verified gap. Patch. |
+| Undeclared ifaddr/referencing deps (BH) | low | Direct correction. Patch. |
+| Unit `uv run` re-syncs at start (BH) | low | Direct correction (`--frozen`). Patch. |
+| Minor-version rule undocumented; error id null vs README (BH x2) | low | Doc correction. Patch. |
+| No handshake timeout or liveness (BH, ECH) | medium | Real. Heartbeat and `DEVICE_OFFLINE` are AD-13 work in Epic 4. Deferred. |
+| get_events cursor breaks on hub restart (BH, ECH) | medium | Hub restart recovery is AD-13 (Epic 4). Deferred. |
+| mDNS addresses captured once, possibly before Wi-Fi is up; VPN interfaces (BH, ECH) | medium | Real under systemd at login. Check in 1.3 with the phone. Deferred. |
+| ARMED cannot be cancelled; COLLECTING has no failure edge (BH) | medium | Real. Belongs to session tools in Story 1.4 and 1.7. Deferred. |
+| hello `recording_state` lacks if/then for reconnect fields (BH) | low | AD-13 reconcile is Epic 4. Rejected for now. |
+| mDNS advertises the configured port when it is 0 (BH, ECH) | low | Port 0 is never used outside tests (advertise=False). Rejected. |
+| Event log unbounded (ECH) | low | A few events per connect; negligible. Rejected. |
+| Label or node_id trailing newline passes `$` (ECH) | low | Phones generate these values. Rejected. |
+| Config errors are tracebacks; unknown keys ignored; config tests (BH, ECH, VG) | low | Keep it light. Rejected. |
+| No automated mDNS test (VG) | low | The manual avahi check is in the spec. Rejected. |
+| `_raise_first` vs best_match; envelope-missing KeyError; startup hang deadline; binary close code; fake_node crash on close; README `--once` and path (BH, ECH) | low | Cosmetic or unlikely. Rejected. |
+| No auth or trust model (BH) | false | The spine's Deferred section states a trusted home LAN. |
+| Planning edits missing from the diff (BH) | false | The diff was scoped to code on purpose. |
 
 ## Verification
 

@@ -1,0 +1,52 @@
+"""Ordered event log (AD-11). get_events(since_seq) is the guaranteed delivery path."""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from typing import Any
+
+from .ports import Clock
+
+NODE_CONNECTED = "node.connected"
+NODE_REJECTED = "node.rejected"
+NODE_DISCONNECTED = "node.disconnected"
+CAPABILITIES_RECEIVED = "capabilities.received"
+
+
+@dataclass(frozen=True)
+class Event:
+    seq: int
+    hub_ns: int
+    type: str
+    data: dict[str, Any] = field(default_factory=dict)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"seq": self.seq, "hub_ns": self.hub_ns, "type": self.type, **self.data}
+
+
+class EventLog:
+    """Append-only, seq starts at 1 and increases by 1. Kept in memory for the process lifetime."""
+
+    def __init__(self, clock: Clock, on_append: Callable[[Event], None] | None = None) -> None:
+        self._clock = clock
+        self._events: list[Event] = []
+        self._on_append = on_append
+
+    @property
+    def last_seq(self) -> int:
+        return self._events[-1].seq if self._events else 0
+
+    def append(self, type: str, **data: Any) -> Event:
+        event = Event(seq=self.last_seq + 1, hub_ns=self._clock.monotonic_ns(), type=type, data=data)
+        self._events.append(event)
+        if self._on_append is not None:
+            self._on_append(event)
+        return event
+
+    def since(self, since_seq: int = 0) -> list[Event]:
+        """Events with seq > since_seq, in order."""
+        if since_seq < 0:
+            since_seq = 0
+        # seq == index + 1, so slicing is exact.
+        return self._events[since_seq:]

@@ -1,0 +1,86 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://spielberg.local/protocol/messages/capabilities.report.schema.json",
+  "title": "capabilities.report (node -> hub)",
+  "description": "The second frame: what the hardware really supports, probed on the device (AD-9). The hub never infers capabilities; anything outside this report returns UNSUPPORTED.",
+  "allOf": [{ "$ref": "envelope.schema.json" }],
+  "type": "object",
+  "required": ["v", "type", "id", "model", "lenses", "zoom", "formats", "locks", "audio_inputs", "device_clock", "timestamp_source"],
+  "additionalProperties": false,
+  "properties": {
+    "v": true,
+    "type": { "const": "capabilities.report" },
+    "id": true,
+    "model": { "type": "string", "minLength": 1, "description": "Hardware model identifier, e.g. iPhone18,1." },
+    "lenses": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "required": ["id", "kind", "zoom_factor"],
+        "additionalProperties": false,
+        "properties": {
+          "id": { "type": "string", "minLength": 1 },
+          "kind": { "enum": ["ultra_wide", "wide", "telephoto", "front", "other"] },
+          "zoom_factor": { "type": "number", "exclusiveMinimum": 0, "description": "Zoom factor at which this lens is native, relative to the wide lens (1.0)." }
+        }
+      }
+    },
+    "zoom": {
+      "type": "object",
+      "required": ["min", "max"],
+      "additionalProperties": false,
+      "properties": {
+        "min": { "type": "number", "exclusiveMinimum": 0 },
+        "max": { "type": "number", "exclusiveMinimum": 0 },
+        "stops": {
+          "type": "array",
+          "items": { "type": "number", "exclusiveMinimum": 0 },
+          "description": "Hardware-derived zoom stops (lens switch-over points and crops), e.g. [0.5, 1, 2, 4, 8]."
+        }
+      }
+    },
+    "formats": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "required": ["width", "height", "fps", "codecs"],
+        "additionalProperties": false,
+        "properties": {
+          "width": { "type": "integer", "minimum": 1 },
+          "height": { "type": "integer", "minimum": 1 },
+          "fps": { "type": "array", "minItems": 1, "items": { "type": "number", "exclusiveMinimum": 0 } },
+          "codecs": { "type": "array", "minItems": 1, "items": { "enum": ["hevc", "h264", "prores"] } }
+        }
+      }
+    },
+    "locks": {
+      "type": "array",
+      "uniqueItems": true,
+      "items": { "enum": ["focus", "exposure", "white_balance"] },
+      "description": "Locks that actually work on this device."
+    },
+    "audio_inputs": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["id", "name"],
+        "additionalProperties": false,
+        "properties": {
+          "id": { "type": "string", "minLength": 1 },
+          "name": { "type": "string" }
+        }
+      }
+    },
+    "device_clock": {
+      "enum": ["host_time", "elapsed_realtime_nanos"],
+      "description": "The one clock every *_device_ns uses (AD-7): host_time on iOS, elapsed_realtime_nanos on Android."
+    },
+    "timestamp_source": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Where frame timestamps come from, e.g. capture_session_clock (iOS) or REALTIME / UNKNOWN (Android)."
+    }
+  }
+}

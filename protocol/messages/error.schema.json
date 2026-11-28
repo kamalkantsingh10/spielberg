@@ -1,0 +1,15 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://spielberg.local/protocol/messages/error.schema.json",
+  "title": "error (either direction)",
+  "description": "An error reply. Carries the id of the frame it answers, or null when that frame had no readable id (e.g. it was not JSON). The payload is the AD-10 shape from errors.json.",
+  "type": "object",
+  "required": ["v", "type", "id", "error"],
+  "additionalProperties": false,
+  "properties": {
+    "v": { "$ref": "envelope.schema.json#/properties/v" },
+    "type": { "const": "error" },
+    "id": { "type": ["string", "null"] },
+    "error": { "$ref": "../errors.json" }
+  }
+}
