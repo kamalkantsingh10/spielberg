@@ -69,11 +69,11 @@ class Scheduler(Protocol):
     def call_later(self, delay_s: float, fn: Callable[[], Awaitable[None]]) -> Cancellable: ...
 
 
-# --- Epic 2: keypad and screen recorder (not wired into the session core yet) -------------------
+# --- Epic 2: keypad and screen recorder ---------------------------------------------------------
 
-# What the pad reports. The meaning is the session's business (Story 2.2): `primary` is
-# start/pause/resume on one key, `end` is a double press of the knob, key2/key3 get their action
-# from hub.toml [keypad.actions]; knob_press and the knob turns are logged only for now.
+# What the pad reports. The meaning is the session's business (Story 2.2, core/session.py):
+# `primary` is start/pause/resume on one key, `end` is a double press of the knob, key2/key3 get
+# their action from hub.toml [keypad.actions]; knob_press and the knob turns are logged only.
 Button = Literal["primary", "key2", "key3", "knob_press", "end", "knob_left", "knob_right"]
 BUTTONS: tuple[Button, ...] = ("primary", "key2", "key3", "knob_press", "end", "knob_left", "knob_right")
 KNOB_TURNS: tuple[Button, ...] = ("knob_left", "knob_right")
@@ -118,11 +118,12 @@ class ScreenPart:
     """One file of a screen recording. Times are hub monotonic ns (AD-7): the pipeline runs on
     CLOCK_MONOTONIC, so start/end are base_time_ns plus the part's running time."""
 
-    index: int  # 1-based, the NN in the file name
-    filename: str  # basename only, e.g. "screen_01.mp4"
+    index: int  # 1-based part number: 1 is <basename>.<ext>, 2 is <basename>_p2.<ext>, ...
+    filename: str  # basename only, e.g. "screen_01.mp4", "screen_01_p2.mp4"
     base_time_ns: int  # the pipeline's GStreamer base time
     start_hub_ns: int
     end_hub_ns: int | None = None  # None while the part is still being written
+    bytes: int | None = None  # file size once closed (None while open or if it can't be read)
 
 
 class ScreenRecorderError(Exception):
@@ -130,7 +131,8 @@ class ScreenRecorderError(Exception):
 
 
 class ScreenRecorder(Protocol):
-    """Records the primary monitor plus default audio into <output_dir>/<basename>_<NN>.<ext>."""
+    """Records the primary monitor plus default audio into <output_dir>/<basename>.<ext>, split
+    every part_max_s into <basename>_p2.<ext>, <basename>_p3.<ext>, ..."""
 
     async def start(
         self,
@@ -138,10 +140,13 @@ class ScreenRecorder(Protocol):
         basename: str,
         part_max_s: float,
         on_part: Callable[[ScreenPart], None] | None = None,
+        on_error: Callable[[str], None] | None = None,
     ) -> ScreenPart:
         """Start recording and return the first part (end_hub_ns None). on_part runs on the
-        caller's event loop each time a part closes, with end_hub_ns set. Raises
-        ScreenRecorderError if the screen cast or the pipeline cannot start."""
+        caller's event loop each time a part opens (end_hub_ns None) or closes (end_hub_ns and
+        bytes set). on_error runs there once if the pipeline fails while recording (the caller
+        then calls stop()). Raises ScreenRecorderError if the screen cast or the pipeline cannot
+        start."""
         ...
 
     async def stop(self) -> list[ScreenPart]:

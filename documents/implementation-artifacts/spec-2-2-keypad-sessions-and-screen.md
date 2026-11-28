@@ -2,9 +2,10 @@
 title: 'Stories 2.2 + 2.3: the keypad runs the shoot, and a key records the screen'
 type: 'feature'
 created: '2026-11-28'
-status: 'draft'
+status: 'in-review'
 route: 'dispatch'
 review_loop_iteration: 0
+baseline_commit: '00ede354bf2251ef5142de2e00643d11ddb53bcf'
 context:
   - '{project-root}/documents/implementation-artifacts/epic-1-context.md'
   - '{project-root}/documents/planning-artifacts/architecture/architecture-spielberg-2026-11-28/ARCHITECTURE-SPINE.md'
@@ -109,6 +110,28 @@ context:
 ## Spec Change Log
 
 ## Review Triage Log
+
+Pass 1 patches applied; full suite green. Real screen test blocked by Mutter 'Session creation inhibited' (screen locked or a share active). Joint device check with Kamal pending.
+
+Pass 1 (BH = blind hunter, ECH = edge-case hunter, VG = verification gap):
+
+| Finding | Verdict | Route |
+|---|---|---|
+| Keypad does not always win: FIFO plus a 10 s drop (BH, ECH claim) | high | Patch (priority lock, never drop) |
+| Pause drops not_stopped, then resume restarts a still-recording camera (BH, ECH) | medium | Patch |
+| Resume drops offline cameras for good (BH, ECH) | medium | Patch (pending_restart on reconnect) |
+| Auto-stop lost across pause/resume (ECH) | medium | Patch |
+| Screen device and number used before a successful start (BH, ECH, VG) | low | Patch |
+| screen_error persists after turning off (ECH) | low | Patch |
+| Cancelled screen start leaves the run set (ECH) | medium | Patch |
+| Shutdown lock handling, `_busy` None, double stop (BH, ECH) | medium | Patch (via `_Exclusive`) |
+| Stop order differs; screen EOS delays cameras (BH) | low | Patch (gather) |
+| Upload route accepts screen files (ECH) | low | Patch |
+| fps hard-coded; keypad loop crash leaves a stale status; log level (BH) | low | Patch |
+| Duplicate results in events; empty message beside the screen tile; docs keys (BH) | low | Patch |
+| Shutdown-with-screen, app wiring, config actions, keypad priority tests (VG, BH) | medium | Patch (tests) |
+| Real recorder only opt-in (VG) | medium | Deferred to a manual run (D-Bus needed); also run once now |
+| Screen timer untested (VG) | low | Rejected |
 
 ## Verification
 

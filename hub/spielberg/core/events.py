@@ -38,6 +38,21 @@ FILE_SIZE_MISMATCH = "file.size_mismatch"
 COLLECT_RETRY = "collect.retry"
 PART_AFTER_COLLECTED = "part.after_collected"
 
+# Keypad (AD-2, AD-11): each button is its own type, keypad.<button> (primary, end, key2, key3,
+# knob_press, knob_left, knob_right), with the action taken or "ignored: <reason>".
+KEYPAD_PRESS_PREFIX = "keypad."
+KEYPAD_CONNECTED = "keypad.connected"
+KEYPAD_DISCONNECTED = "keypad.disconnected"
+KEYPAD_WAITING = "keypad.waiting"  # a press waited longer than command_timeout_s for a running call
+SESSION_PAUSED = "session.paused"
+SESSION_RESUMED = "session.resumed"
+SESSION_RESTARTED = "session.restarted"  # a camera offline at the resume, restarted on reconnect
+SCREEN_ON = "screen.on"
+SCREEN_OFF = "screen.off"
+SCREEN_STARTED = "screen.started"
+SCREEN_STOPPED = "screen.stopped"
+SCREEN_FAILED = "screen.failed"
+
 
 @dataclass(frozen=True)
 class Event:

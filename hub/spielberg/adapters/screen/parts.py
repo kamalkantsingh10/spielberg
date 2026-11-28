@@ -19,12 +19,15 @@ def check_basename(basename: str) -> str:
 
 
 def location_pattern(output_dir: str, basename: str, ext: str) -> str:
-    """splitmuxsink's location: <dir>/<basename>_%02d.<ext> (with start-index=1: _01, _02, ...)."""
-    return os.path.join(output_dir, f"{check_basename(basename)}_%02d.{ext}")
+    """splitmuxsink's fallback location pattern (<dir>/<basename>_p%d.<ext>); the recorder names
+    every fragment itself through format-location (part_filename), so this is only a default."""
+    return os.path.join(output_dir, f"{check_basename(basename)}_p%d.{ext}")
 
 
 def part_filename(basename: str, index: int, ext: str) -> str:
-    return f"{basename}_{index:02d}.{ext}"
+    """AD-8-like part names: the first part is <basename>.<ext>, a split adds _p2, _p3, ...
+    (e.g. screen_03.mp4, screen_03_p2.mp4), like a node's split of a camera clip."""
+    return f"{basename}.{ext}" if index == 1 else f"{basename}_p{index}.{ext}"
 
 
 class PartBook:
@@ -45,10 +48,10 @@ class PartBook:
 
     def _index_of(self, location: str) -> int:
         name = os.path.basename(location)
-        m = re.fullmatch(re.escape(self.basename) + r"_(\d+)\." + re.escape(self.ext), name)
+        m = re.fullmatch(re.escape(self.basename) + r"(?:_p([2-9]|[1-9][0-9]+))?\." + re.escape(self.ext), name)
         if not m:
             raise ValueError(f"unexpected part file {name!r} for basename {self.basename!r}")
-        return int(m.group(1))
+        return int(m.group(1)) if m.group(1) else 1
 
     def opened(self, location: str, running_time_ns: int) -> ScreenPart:
         index = self._index_of(location)

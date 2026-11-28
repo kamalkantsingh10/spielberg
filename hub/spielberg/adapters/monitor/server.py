@@ -116,6 +116,7 @@ class Monitor:
                 ][::-1],
                 "pending_files": len(s.pending()),
                 "collected_files": sum(1 for p in s.parts if p.collected),
+                "user_hold": s.user_hold,
             }
         # Parts of every session still collecting: (node_id, session dir, filename, collected, bytes).
         uploads = [
@@ -142,10 +143,18 @@ class Monitor:
                 "previewing": self.leases.is_leased(d.node_id),
                 "preview_error": self.leases.unavailable(d.node_id) if d.connected else None,
             })
+        screen = status["screen"]
+        rec = screen.get("recording")
+        if rec is not None:
+            start = rec.get("start_hub_ns")
+            rec = {"clip": rec["clip"], "file": rec["file"],
+                   "elapsed_s": round(max(0, now - start) / 1e9, 1) if start is not None else None}
         data = {
-            "hub": {"hub_ns": now, "watching": self.leases.watching(now)},
+            "hub": {"hub_ns": now, "watching": self.leases.watching(now), "keypad": status["keypad"]},
             "session": session,
             "devices": devices,
+            # The keypad-only screen pseudo-device: a tile without a preview.
+            "screen": {**screen, "recording": rec},
         }
         return data, uploads, s.path if s is not None else self.default_folder
 

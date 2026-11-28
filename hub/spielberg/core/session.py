@@ -14,6 +14,13 @@ Multi-device commands are not atomic: the per-device commands run concurrently a
 returns one result per device, `{device, ok}` or `{device, error}` (AD-1). Calls in the wrong
 state raise INVALID_STATE. Session commands queue on one lock, so they never interleave.
 
+The keypad (Stories 2.2/2.3, AD-2) reaches the session through `on_keypad`, on the same lock:
+key 1 starts / pauses / resumes, a double knob press ends, key2/key3 do their hub.toml action
+(screen toggle, marker). A keypad pause sets `user_hold`: until a keypad resume, the agent's
+start_recording fails with USER_PAUSED. The screen is a keypad-only pseudo-device (label
+`screen`) reached through the ScreenRecorder port: it records `screen_<NN>.mp4` straight into
+the session folder while the session is recording and `screen_on` is set.
+
 asyncio is used here only for gather and Lock (concurrency, no I/O); the core still reaches
 the outside world through the ports.
 """
@@ -30,9 +37,21 @@ from typing import Any, TypeVar
 
 from . import events as ev
 from .camera_settings import DEFAULT_ZOOM_DURATION_S, FORMAT_KEYS, applied_from_reply, build_configure
-from .errors import DEVICE_OFFLINE, INVALID_STATE, UNSUPPORTED, HubError
+from .errors import DEVICE_OFFLINE, INVALID_STATE, UNSUPPORTED, USER_PAUSED, HubError
 from .events import EventLog
-from .ports import Cancellable, Clock, NodeLink, Scheduler, SessionDirExists, Storage, WallClock
+from .ports import (
+    Cancellable,
+    Clock,
+    KeypadConnection,
+    KeyPress,
+    NodeLink,
+    Scheduler,
+    ScreenPart,
+    ScreenRecorder,
+    SessionDirExists,
+    Storage,
+    WallClock,
+)
 from .registry import ENVELOPE_KEYS, Device, DeviceRegistry
 from .session_state import SessionStateMachine, State, Trigger
 
@@ -55,6 +74,13 @@ CSV_COLUMNS = ("name", "camera", "file", "start_wall", "end_wall", "duration_s",
 # A session takes commands (start, stop, markers, settings) only in these states.
 OPEN_STATES = frozenset({State.IDLE, State.ARMED, State.RECORDING, State.PAUSED})
 _SPLIT_SUFFIX = re.compile(r"_p[0-9]+$")
+# The screen pseudo-device (AD-2): its label, and its key in the manifest's devices and parts.
+SCREEN = "screen"
+KEYPAD_CLIP_NAME = "shoot"  # clip name of a keypad-started session
+KEYPAD_MARKER_TEXT = "keypad"
+DEFAULT_KEYPAD_ACTIONS = {"key2": "screen", "key3": "marker"}
+PRIORITY_KEYPAD = 0  # the keypad always wins (AD-2): ahead of every waiting agent call
+PRIORITY_AGENT = 1
 
 
 def sanitize_name(raw: str) -> str:
@@ -182,6 +208,7 @@ class SessionDevice:
     label: str
     model: str | None
     configured: dict[str, Any] | None = None
+    kind: str = "camera"  # or "screen" (the pseudo-device)
 
 
 @dataclass
@@ -204,6 +231,16 @@ class Session:
     clip_counts: dict[tuple[str, str], int] = field(default_factory=dict)
     # Every applied camera settings change: {node_id, label, hub_ns, wall, source, changes}.
     settings_changes: list[dict[str, Any]] = field(default_factory=list)
+    # Keypad pause (AD-2): set by a keypad pause, cleared only by a keypad resume (or the end).
+    user_hold: bool = False
+    # The live set before the pause: node_id -> the name of its last clip, restarted on resume.
+    resume_live: dict[str, str] = field(default_factory=dict)
+    last_name: dict[str, str] = field(default_factory=dict)  # node_id -> name of its last clip
+    # Remembered cameras that were offline at the resume: restarted when they reconnect.
+    pending_restart: dict[str, str] = field(default_factory=dict)
+    # Auto-stops interrupted by a pause: node_id -> (remaining s, name, duration_s).
+    resume_auto_stop: dict[str, tuple[float, str, float]] = field(default_factory=dict)
+    screen_clips: int = 0  # NN of the last screen_<NN> clip
 
     def csv_rows(self) -> list[dict[str, str]]:
         return [p.csv_row() for seg in self.segments for p in seg.parts]
@@ -213,8 +250,9 @@ class Session:
         return [p for seg in self.segments for p in seg.parts]
 
     def pending(self) -> list[Part]:
-        """Parts whose file is not in the session folder yet."""
-        return [p for p in self.parts if not p.collected]
+        """Parts whose file is not in the session folder yet. The screen writes straight into
+        the folder, so it never needs collecting."""
+        return [p for p in self.parts if not p.collected and p.node_id != SCREEN]
 
     def find_part(self, node_id: str | None, filename: str) -> Part | None:
         return next((p for p in self.parts if p.filename == filename and node_id in (None, p.node_id)), None)
@@ -244,13 +282,26 @@ class Session:
             "state": self.state.value,
             "state_history": copy.deepcopy(self.state_history),
             "devices": {
-                node_id: {"label": d.label, "model": d.model, "configured": copy.deepcopy(d.configured)}
+                node_id: {"label": d.label, "model": d.model, "configured": copy.deepcopy(d.configured),
+                          "kind": d.kind}
                 for node_id, d in self.devices.items()
             },
             "segments": [s.to_dict() for s in self.segments],
             "markers": copy.deepcopy(self.markers),
             "settings_changes": copy.deepcopy(self.settings_changes),
+            "user_hold": self.user_hold,
         }
+
+
+@dataclass
+class _ScreenRun:
+    """One screen recording: clip screen_<NN> in one segment (its splits are its parts)."""
+
+    session: Session
+    clip: int
+    basename: str
+    segment: Segment
+    failed: bool = False
 
 
 class SessionService:
@@ -265,6 +316,12 @@ class SessionService:
         scheduler: Scheduler | None = None,
         default_folder: str | None = None,
         auto_collect: bool = True,
+        screen: ScreenRecorder | None = None,
+        screen_part_max_s: float = 600.0,
+        screen_info: dict[str, Any] | None = None,
+        screen_unavailable: str | None = None,
+        keypad_actions: dict[str, str] | None = None,
+        keypad_wait_s: float = 10.0,
     ) -> None:
         self._clock = clock
         self._wall = wall
@@ -278,13 +335,28 @@ class SessionService:
         # Every session of this hub process, by session_id; `session` is the latest.
         self.sessions: dict[str, Session] = {}
         self.session: Session | None = None
-        self._lock = asyncio.Lock()
+        self._lock = _PriorityLock()
         self._busy: str | None = None  # the command holding the lock, for get_status
         # Per node_id: the auto-stop timer from start_recording(duration_s).
         self._timers: dict[str, Cancellable] = {}
+        self._timer_info: dict[str, tuple[int, str, float]] = {}  # node_id -> (deadline ns, name, duration_s)
         # node_ids with a record.start in flight: their part.started is expected, not stray.
         self._starting: set[str] = set()
         self._tasks: set[asyncio.Future[None]] = set()  # file verifications in flight
+        # Screen pseudo-device (AD-2). `screen_on` is toggled by the keypad only and outlives
+        # sessions; the recorder runs only while a session is recording with screen_on set.
+        self._screen = screen
+        self._screen_part_max_s = screen_part_max_s
+        self._screen_info = dict(screen_info or {})
+        self._screen_unavailable = None if screen is not None else (screen_unavailable or "no screen recorder")
+        self.screen_on = False
+        self.screen_error: str | None = None
+        self._screen_run: _ScreenRun | None = None
+        # Keypad: what key2/key3/knob do, how long a press waits for a running agent call, and
+        # the pad's connection (from KeypadConnection; "disconnected" until it shows up).
+        self._keypad_actions = dict(DEFAULT_KEYPAD_ACTIONS if keypad_actions is None else keypad_actions)
+        self._keypad_wait_s = keypad_wait_s
+        self.keypad: dict[str, Any] = {"connected": False, "detail": "waiting for the keypad", "hub_ns": None}
         registry.set_node_event_sink(self.on_node_event)
         registry.set_node_ready_sink(self.on_node_ready)
 
@@ -294,48 +366,60 @@ class SessionService:
         self, folder: str | None = None, planned_duration_s: int = DEFAULT_PLANNED_DURATION_S
     ) -> dict[str, Any]:
         async with self._exclusive("create_session"):
-            if self.session is not None and self.session.state in OPEN_STATES:
-                raise HubError(
-                    INVALID_STATE, f"session {self.session.session_id} is {self.session.state.value}; end it first"
-                )
-            if folder is None:
-                folder = self._default_folder
-            if not isinstance(folder, str) or not folder.strip():
-                raise HubError(UNSUPPORTED, "folder must be a non-empty absolute path")
-            if isinstance(planned_duration_s, bool) or not isinstance(planned_duration_s, int) or planned_duration_s < 1:
-                raise HubError(UNSUPPORTED, "planned_duration_s must be a positive integer")
-            now = self._wall.local_now()
-            session_id, path = self._make_session_dir(folder, now.strftime("%Y%m%d-%H%M%S"))
-            s = Session(
-                session_id=session_id,
-                path=path,
-                created_at=now.isoformat(timespec="seconds"),
-                created_hub_ns=self._clock.monotonic_ns(),
-                planned_duration_s=planned_duration_s,
+            s, results = await self._create(folder, planned_duration_s, Trigger.CREATE_SESSION)
+            return {"session_id": s.session_id, "path": s.path, "state": s.state.value, "configure": results}
+
+    async def _create(
+        self, folder: str | None, planned_duration_s: int, trigger: Trigger
+    ) -> tuple[Session, list[dict[str, Any]]]:
+        """A new session in <folder>/<session_id>/, configured on every connected camera. The
+        trigger is CREATE_SESSION (-> armed) or KEYPAD_START (-> recording, segment 1 open).
+        Call with the lock held."""
+        if self.session is not None and self.session.state in OPEN_STATES:
+            raise HubError(
+                INVALID_STATE, f"session {self.session.session_id} is {self.session.state.value}; end it first"
             )
-            self.session = s
-            self.sessions[session_id] = s
-            self._events.append(ev.SESSION_CREATED, session_id=session_id, path=path, planned_duration_s=planned_duration_s)
-            self._transition(s, Trigger.CREATE_SESSION)
-            cameras = self._registry.connected()
-            for device in cameras:
-                s.devices[device.node_id] = SessionDevice(device.label, device.capabilities.get("model"))
-            self._save(s)
+        if folder is None:
+            folder = self._default_folder
+        if not isinstance(folder, str) or not folder.strip():
+            raise HubError(UNSUPPORTED, "folder must be a non-empty absolute path")
+        if isinstance(planned_duration_s, bool) or not isinstance(planned_duration_s, int) or planned_duration_s < 1:
+            raise HubError(UNSUPPORTED, "planned_duration_s must be a positive integer")
+        now = self._wall.local_now()
+        session_id, path = self._make_session_dir(folder, now.strftime("%Y%m%d-%H%M%S"))
+        s = Session(
+            session_id=session_id,
+            path=path,
+            created_at=now.isoformat(timespec="seconds"),
+            created_hub_ns=self._clock.monotonic_ns(),
+            planned_duration_s=planned_duration_s,
+        )
+        self.session = s
+        self.sessions[session_id] = s
+        self._events.append(ev.SESSION_CREATED, session_id=session_id, path=path, planned_duration_s=planned_duration_s,
+                            by="keypad" if trigger is Trigger.KEYPAD_START else "agent")
+        self._transition(s, trigger)
+        if s.state is State.RECORDING:
+            s.segments.append(Segment(index=1, start_hub_ns=self._clock.monotonic_ns()))
+        cameras = self._registry.connected()
+        for device in cameras:
+            s.devices[device.node_id] = SessionDevice(device.label, device.capabilities.get("model"))
+        self._save(s)
 
-            async def configure(device: Device) -> dict[str, Any]:
-                fmt = default_format(device.capabilities)
-                if fmt is None:
-                    return self._result(device, "camera.configure", HubError(UNSUPPORTED, "no formats reported"))
-                result = await self._command(device, "camera.configure", fmt)
-                if result.get("ok"):
-                    s.devices[device.node_id].configured = fmt
-                    self._settings_changed(device, "hub", dict(fmt), self._clock.monotonic_ns(),
-                                           self._wall.local_now().isoformat(timespec="milliseconds"))
-                return result
+        async def configure(device: Device) -> dict[str, Any]:
+            fmt = default_format(device.capabilities)
+            if fmt is None:
+                return self._result(device, "camera.configure", HubError(UNSUPPORTED, "no formats reported"))
+            result = await self._command(device, "camera.configure", fmt)
+            if result.get("ok"):
+                s.devices[device.node_id].configured = fmt
+                self._settings_changed(device, "hub", dict(fmt), self._clock.monotonic_ns(),
+                                       self._wall.local_now().isoformat(timespec="milliseconds"))
+            return result
 
-            results = await _each(cameras, configure)
-            self._save(s)
-            return {"session_id": session_id, "path": path, "state": s.state.value, "configure": results}
+        results = await _each(cameras, configure)
+        self._save(s)
+        return s, results
 
     def _make_session_dir(self, folder: str, base_id: str) -> tuple[str, str]:
         """<folder>/<session_id>/, suffixing -2, -3 ... when that folder already exists."""
@@ -354,6 +438,8 @@ class SessionService:
     ) -> dict[str, Any]:
         async with self._exclusive("start_recording"):
             s = self._active()
+            if s.user_hold:
+                raise HubError(USER_PAUSED, "paused from the keypad; only a keypad resume continues the shoot")
             name = sanitize_name(name)
             if devices is not None and len(devices) == 0:
                 raise HubError(UNSUPPORTED, "devices must not be empty (None means every connected camera)")
@@ -364,50 +450,78 @@ class SessionService:
                     raise HubError(UNSUPPORTED, "this hub has no scheduler for duration_s")
             if s.state not in (State.ARMED, State.RECORDING):
                 raise HubError(INVALID_STATE, f"start_recording is not allowed in state {s.state.value}")
-            if s.state is State.ARMED:
-                self._transition(s, Trigger.START)
-                s.segments.append(Segment(index=1, start_hub_ns=self._clock.monotonic_ns()))
-                self._save(s)
-            seg = s.segment
-            assert seg is not None
-
-            async def start(target: tuple[str, Device | None]) -> dict[str, Any]:
-                label, device = target
-                if device is None:
-                    return self._offline(label, "record.start")
-                if device.node_id in s.live:
-                    return self._result(device, "record.start", HubError(INVALID_STATE, "already recording"), name)
-                s.devices.setdefault(device.node_id, SessionDevice(device.label, device.capabilities.get("model")))
-                # The number is used even if the start fails: a timed-out node may have the file.
-                clip = s.next_clip(name, device)
-                self._starting.add(device.node_id)
-                try:
-                    result = await self._command(
-                        device,
-                        "record.start",
-                        {"session_id": s.session_id, "segment_index": seg.index, "filename": clip.filename},
-                        name=name,
-                    )
-                finally:
-                    self._starting.discard(device.node_id)
-                result["file"] = clip.filename
-                if result.get("ok"):
-                    if device.node_id not in s.live:
-                        self._set_live(s, device, True, "record.start")
-                    if duration_s is not None:
-                        self._schedule_auto_stop(s, device.node_id, duration_s, name, duration_s)
-                        result["auto_stop_s"] = duration_s
-                return result
-
-            results = await _each(self._resolve(devices), start)
+            began = s.state is State.ARMED
+            if began:
+                self._begin_recording(s, Trigger.START)
+            results = await self._start_devices(s, [(label, d, name) for label, d in self._resolve(devices)],
+                                                duration_s)
+            if began:
+                await self._screen_start(s, "start")
             self._save(s)
             return {"state": s.state.value, "name": name, "results": results, "live": self._live_labels(s)}
+
+    def _begin_recording(self, s: Session, trigger: Trigger) -> None:
+        """armed -> recording (agent start or keypad start): segment 1 opens."""
+        self._transition(s, trigger)
+        s.segments.append(Segment(index=len(s.segments) + 1, start_hub_ns=self._clock.monotonic_ns()))
+        self._save(s)
+
+    async def _start_devices(
+        self, s: Session, targets: list[tuple[str, Device | None, str]], duration_s: int | None = None
+    ) -> list[dict[str, Any]]:
+        """record.start on each (label, device, clip name) in the current segment, concurrently.
+        Call with the lock held."""
+        seg = s.segment
+        assert seg is not None
+
+        async def start(target: tuple[str, Device | None, str]) -> dict[str, Any]:
+            label, device, name = target
+            if device is None:
+                return self._offline(label, "record.start")
+            if device.node_id in s.live:
+                return self._result(device, "record.start", HubError(INVALID_STATE, "already recording"), name)
+            s.devices.setdefault(device.node_id, SessionDevice(device.label, device.capabilities.get("model")))
+            # The number is used even if the start fails: a timed-out node may have the file.
+            clip = s.next_clip(name, device)
+            s.last_name[device.node_id] = name
+            self._starting.add(device.node_id)
+            try:
+                result = await self._command(
+                    device,
+                    "record.start",
+                    {"session_id": s.session_id, "segment_index": seg.index, "filename": clip.filename},
+                    name=name,
+                )
+            finally:
+                self._starting.discard(device.node_id)
+            result["file"] = clip.filename
+            if result.get("ok"):
+                if device.node_id not in s.live:
+                    self._set_live(s, device, True, "record.start")
+                if duration_s is not None:
+                    self._schedule_auto_stop(s, device.node_id, duration_s, name, duration_s)
+                    result["auto_stop_s"] = duration_s
+            return result
+
+        return await _each(targets, start)
 
     async def stop_recording(self, devices: list[str] | None = None) -> dict[str, Any]:
         async with self._exclusive("stop_recording"):
             s = self.session
-            if s is None or s.state is not State.RECORDING:
+            if s is None or s.state not in (State.RECORDING, State.PAUSED):
                 return await self._stop_orphans(devices)
+            if s.state is State.PAUSED:
+                # Nothing records while paused; a stopped camera just won't come back on resume.
+                wanted = None if devices is None else set(devices)
+                for node_id in list(s.resume_live):
+                    if wanted is None or s.devices[node_id].label in wanted:
+                        del s.resume_live[node_id]
+                        s.resume_auto_stop.pop(node_id, None)
+            if s.pending_restart:
+                wanted = None if devices is None else set(devices)
+                for node_id in list(s.pending_restart):
+                    if wanted is None or s.devices[node_id].label in wanted:
+                        del s.pending_restart[node_id]
             if devices is None:
                 # Every connected camera, plus live ones that dropped off (reported offline).
                 targets: list[tuple[str, Device | None]] = [(d.label, d) for d in self._registry.connected()]
@@ -455,8 +569,9 @@ class SessionService:
 
     def add_marker(self, text: str) -> dict[str, Any]:
         s = self._active()
-        if s.state is not State.RECORDING:
-            raise HubError(INVALID_STATE, f"add_marker is only allowed while recording (state {s.state.value})")
+        if s.state not in (State.RECORDING, State.PAUSED):
+            raise HubError(INVALID_STATE,
+                           f"add_marker is only allowed while recording or paused (state {s.state.value})")
         marker = {"text": text, "hub_ns": self._clock.monotonic_ns()}
         s.markers.append(marker)
         self._events.append(ev.MARKER_ADDED, session_id=s.session_id, **marker)
@@ -465,46 +580,385 @@ class SessionService:
 
     async def end_session(self) -> dict[str, Any]:
         async with self._exclusive("end_session"):
-            s = self._active()
-            if s.state not in (State.ARMED, State.RECORDING):
-                raise HubError(INVALID_STATE, f"end_session is not allowed in state {s.state.value}")
-            for node_id in list(self._timers):
-                self._cancel_auto_stop(node_id)
+            return await self._end_session()
 
-            async def stop(node_id: str) -> dict[str, Any]:
-                device = self._registry.get(node_id)
-                if device is None or not device.connected:
-                    return self._offline(s.devices[node_id].label, "record.stop")
-                result = await self._command(device, "record.stop", {"session_id": s.session_id})
-                if result.get("ok") and node_id in s.live:
-                    self._set_live(s, device, False, "end_session")
-                return result
+    async def _stop_live(self, s: Session, reason: str) -> tuple[list[dict[str, Any]], list[str]]:
+        """record.stop to every live camera; then the live set is empty (a camera whose stop
+        failed may still be recording, AD-13, but the hub no longer counts it). Returns the
+        results and the node_ids whose stop failed. Lock held."""
+        for node_id in list(self._timers):
+            self._cancel_auto_stop(node_id)
 
-            results = await _each(list(s.live), stop)
-            still_live = self._live_labels(s)
-            self._transition(s, Trigger.END)
-            now = self._clock.monotonic_ns()
-            if s.segment is not None and s.segment.end_hub_ns is None:
-                s.segment.end_hub_ns = now
-            if s.live:
-                # Their stop failed; the phones may still be recording (AD-13). The session is over.
-                s.live.clear()
-                self._events.append(ev.LIVE_SET, session_id=s.session_id, live=[], change="cleared", reason="end_session")
+        async def stop(node_id: str) -> dict[str, Any]:
+            device = self._registry.get(node_id)
+            if device is None or not device.connected:
+                return self._offline(s.devices[node_id].label, "record.stop")
+            result = await self._command(device, "record.stop", {"session_id": s.session_id})
+            if result.get("ok") and node_id in s.live:
+                self._set_live(s, device, False, reason)
+            return result
+
+        results = await _each(list(s.live), stop)
+        not_stopped = list(s.live)
+        if s.live:
+            s.live.clear()
+            self._events.append(ev.LIVE_SET, session_id=s.session_id, live=[], change="cleared", reason=reason)
+        return results, not_stopped
+
+    async def _end_session(self) -> dict[str, Any]:
+        s = self._active()
+        if s.state not in (State.ARMED, State.RECORDING, State.PAUSED):
+            raise HubError(INVALID_STATE, f"end_session is not allowed in state {s.state.value}")
+        # A camera whose stop failed may still be recording (AD-13); the session is over anyway.
+        (results, not_stopped), _ = await asyncio.gather(self._stop_live(s, "end_session"),
+                                                         self._screen_stop(s, "end_session"))
+        still_live = [s.devices[n].label for n in not_stopped]
+        s.user_hold = False
+        s.resume_live.clear()
+        s.pending_restart.clear()
+        s.resume_auto_stop.clear()
+        self._transition(s, Trigger.END)
+        if s.segment is not None and s.segment.end_hub_ns is None:
+            s.segment.end_hub_ns = self._clock.monotonic_ns()
+        self._save(s)
+        collect: list[dict[str, Any]] = []
+        if not s.pending():
+            # Cancelled / nothing recorded / only the screen (already in the folder): done.
+            self._transition(s, Trigger.COLLECTED)
             self._save(s)
-            collect: list[dict[str, Any]] = []
-            if not s.parts:
-                self._transition(s, Trigger.COLLECTED)  # cancelled / nothing recorded: done
+        elif self._auto_collect:
+            collect = await self._start_collection(s, "auto_collect")
+        return {
+            "session_id": s.session_id,
+            "path": s.path,
+            "state": s.state.value,
+            "results": results,
+            "not_stopped": still_live,
+            "collect": collect,
+        }
+
+    # --- keypad (Stories 2.2, 2.3; AD-2) ------------------------------------------------------
+
+    async def on_keypad(self, item: KeyPress | KeypadConnection) -> None:
+        """One keypad item, in arrival order. A press takes the session lock ahead of every
+        waiting agent call (it waits only for the call holding it) and is never dropped; a wait
+        longer than keypad_wait_s is logged as keypad.waiting."""
+        if isinstance(item, KeypadConnection):
+            self.keypad = {"connected": item.connected, "detail": item.detail, "hub_ns": item.hub_ns}
+            self._events.append(ev.KEYPAD_CONNECTED if item.connected else ev.KEYPAD_DISCONNECTED,
+                                detail=item.detail, at_hub_ns=item.hub_ns)
+            return
+        etype = ev.KEYPAD_PRESS_PREFIX + item.button
+
+        def slow(busy: str | None) -> None:
+            self._events.append(ev.KEYPAD_WAITING, button=item.button, press_hub_ns=item.hub_ns, busy=busy,
+                                waited_s=self._keypad_wait_s)
+
+        extra: dict[str, Any] = {}
+        async with self._exclusive(etype, PRIORITY_KEYPAD, on_slow=slow):
+            try:
+                action, extra = await self._keypad_action(item)
+            except HubError as err:
+                action, extra = "failed", {"error": err.to_dict()}
+            except Exception as exc:  # a bug must not kill the keypad loop
+                action, extra = "failed", {"error": {"code": INVALID_STATE,
+                                                     "message": f"{type(exc).__name__}: {exc}"}}
+        s = self.session
+        self._events.append(etype, press_hub_ns=item.hub_ns, count=item.count, action=action,
+                            session_id=s.session_id if s is not None else None, **extra)
+
+    def _keypad_button_action(self, button: str) -> str:
+        if button == "primary":
+            return "primary"
+        if button == "end":
+            return "end"
+        return self._keypad_actions.get(button, "none")
+
+    async def _keypad_action(self, press: KeyPress) -> tuple[str, dict[str, Any]]:
+        """Do what the press means now. Returns (action taken or 'ignored: <reason>', details).
+        Lock held."""
+        action = self._keypad_button_action(press.button)
+        s = self.session
+        state = s.state if s is not None and s.state in OPEN_STATES else State.IDLE
+        if action == "primary":
+            if state is State.IDLE:
+                s, configure = await self._create(None, DEFAULT_PLANNED_DURATION_S, Trigger.KEYPAD_START)
+                results = await self._start_devices(s, [(d.label, d, KEYPAD_CLIP_NAME) for d in self._registry.connected()])
+                await self._screen_start(s, "keypad start")
                 self._save(s)
-            elif self._auto_collect:
-                collect = await self._start_collection(s, "auto_collect")
-            return {
-                "session_id": s.session_id,
-                "path": s.path,
-                "state": s.state.value,
-                "results": results,
-                "not_stopped": still_live,
-                "collect": collect,
-            }
+                return "start", {"path": s.path, "configure": configure, "results": results,
+                                 "live": self._live_labels(s)}
+            assert s is not None
+            if state is State.ARMED:
+                self._begin_recording(s, Trigger.KEYPAD_START)
+                # The agent can't pick a live set without starting it, so: every connected camera.
+                targets = [(d.label, d, KEYPAD_CLIP_NAME) for d in self._registry.connected()]
+                results = await self._start_devices(s, targets)
+                await self._screen_start(s, "keypad start")
+                self._save(s)
+                return "start", {"results": results, "live": self._live_labels(s)}
+            if state is State.RECORDING:
+                return "pause", await self._pause(s)
+            if state is State.PAUSED:
+                return "resume", await self._resume(s)
+        if action == "end":
+            if state in (State.ARMED, State.RECORDING, State.PAUSED):
+                out = await self._end_session()
+                return "end", {"results": out["results"], "not_stopped": out["not_stopped"],
+                               "collect": out["collect"], "state": out["state"]}
+            return "ignored: no open session", {}
+        if action == "screen":
+            return await self._toggle_screen()
+        if action == "marker":
+            if state in (State.RECORDING, State.PAUSED):
+                return "marker", self.add_marker(KEYPAD_MARKER_TEXT)
+            return f"ignored: markers need a recording or paused session (state {state.value})", {}
+        return "ignored: no action", {}
+
+    async def _pause(self, s: Session) -> dict[str, Any]:
+        """Keypad pause (AD-2): stop every live camera and the screen (concurrently), set
+        user_hold, remember the live set (each camera's last clip name, and what is left of its
+        auto-stop) for the resume. A camera whose stop failed may still be recording (AD-13):
+        it is left as it is and not restarted on resume. Lock held."""
+        now = self._clock.monotonic_ns()
+        remembered = {nid: s.last_name.get(nid, KEYPAD_CLIP_NAME) for nid in s.live}
+        remembered.update(s.pending_restart)  # still offline since the last resume
+        s.pending_restart = {}
+        s.resume_auto_stop = {}
+        for nid in s.live:
+            info = self._timer_info.get(nid)
+            if info is not None:
+                deadline, name, duration_s = info
+                s.resume_auto_stop[nid] = (max(0.0, (deadline - now) / 1e9), name, duration_s)
+        (results, not_stopped), _ = await asyncio.gather(self._stop_live(s, "pause"), self._screen_stop(s, "pause"))
+        for nid in not_stopped:
+            remembered.pop(nid, None)
+            s.resume_auto_stop.pop(nid, None)
+        s.resume_live = remembered
+        s.user_hold = True
+        self._transition(s, Trigger.PAUSE)
+        if s.segment is not None and s.segment.end_hub_ns is None:
+            s.segment.end_hub_ns = self._clock.monotonic_ns()
+        self._save(s)
+        resume = [s.devices[n].label for n in remembered]
+        failed = [s.devices[n].label for n in not_stopped]
+        e = self._events.append(ev.SESSION_PAUSED, session_id=s.session_id, resume_live=resume, not_stopped=failed,
+                                results=results)
+        return {"event_seq": e.seq, "resume_live": resume, "not_stopped": failed}
+
+    async def _resume(self, s: Session) -> dict[str, Any]:
+        """Keypad resume: clear user_hold, open a new segment, restart the remembered cameras
+        with their last clip name (the NN counts on), their remaining auto-stop, and the screen
+        if screen_on. A camera offline now is restarted when it reconnects. Lock held."""
+        s.user_hold = False
+        self._transition(s, Trigger.RESUME)
+        s.segments.append(Segment(index=len(s.segments) + 1, start_hub_ns=self._clock.monotonic_ns()))
+        targets: list[tuple[str, Device | None, str]] = []
+        for node_id, name in s.resume_live.items():
+            d = self._registry.get(node_id)
+            if d is None or not d.connected:
+                s.pending_restart[node_id] = name
+            else:
+                targets.append((d.label, d, name))
+        s.resume_live = {}
+        self._save(s)
+        results, _ = await asyncio.gather(self._start_devices(s, targets), self._screen_start(s, "resume"))
+        self._restore_auto_stops(s)
+        self._save(s)
+        pending = [s.devices[n].label for n in s.pending_restart]
+        e = self._events.append(ev.SESSION_RESUMED, session_id=s.session_id,
+                                segment_index=s.segment.index if s.segment else None,
+                                results=results, live=self._live_labels(s), pending_restart=pending)
+        return {"event_seq": e.seq, "live": self._live_labels(s), "pending_restart": pending}
+
+    def _restore_auto_stops(self, s: Session) -> None:
+        """Reschedule the auto-stop a pause interrupted, for every camera that is live again."""
+        for nid in [n for n in s.resume_auto_stop if n in s.live]:
+            remaining, name, duration_s = s.resume_auto_stop.pop(nid)
+            if self._scheduler is not None:
+                self._schedule_auto_stop(s, nid, remaining, name, duration_s)
+
+    def _restart_on_reconnect(self, device: Device) -> None:
+        """A camera that was offline at the resume came back while the session still records."""
+        s = self.session
+        if s is None or device.node_id not in s.pending_restart or self._scheduler is None:
+            return
+
+        async def go() -> None:
+            async with self._exclusive("restart_on_reconnect"):
+                d = self._registry.get(device.node_id)
+                if (self.session is not s or s.state is not State.RECORDING or device.node_id not in s.pending_restart
+                        or d is None or not d.connected):
+                    return
+                name = s.pending_restart.pop(device.node_id)
+                results = await self._start_devices(s, [(d.label, d, name)])
+                self._restore_auto_stops(s)
+                self._save(s)
+                self._events.append(ev.SESSION_RESTARTED, session_id=s.session_id, label=d.label, results=results,
+                                    reason="reconnect after resume")
+
+        self._scheduler.call_later(0, go)
+
+    # --- screen pseudo-device (Story 2.3) -----------------------------------------------------
+
+    async def _toggle_screen(self) -> tuple[str, dict[str, Any]]:
+        if self._screen is None:
+            return f"ignored: screen unavailable ({self._screen_unavailable})", {}
+        self.screen_on = not self.screen_on
+        if not self.screen_on:
+            self.screen_error = None
+        s = self.session
+        self._events.append(ev.SCREEN_ON if self.screen_on else ev.SCREEN_OFF,
+                            session_id=s.session_id if s is not None else None)
+        recording = s is not None and s.state is State.RECORDING
+        if self.screen_on:
+            if not recording:
+                return "screen on (records from the next start or resume)", {}
+            assert s is not None
+            await self._screen_start(s, "key2")
+            return "screen on", {"file": self._screen_file(), "error": self.screen_error}
+        if recording:
+            assert s is not None
+            await self._screen_stop(s, "key2")
+        return "screen off", {}
+
+    def _screen_file(self) -> str | None:
+        run = self._screen_run
+        if run is None:
+            return None
+        open_parts = [p for p in run.segment.parts if p.node_id == SCREEN and p.clip == run.clip and p.open]
+        return open_parts[-1].filename if open_parts else None
+
+    async def _screen_start(self, s: Session, reason: str) -> None:
+        """Start screen_<NN> if screen_on, the session records and nothing runs yet. A failure is
+        logged (screen.failed) and shown in status; screen_on stays set. Lock held."""
+        if self._screen is None or not self.screen_on or self._screen_run is not None or s.state is not State.RECORDING:
+            return
+        seg = s.segment
+        assert seg is not None
+        nn = s.screen_clips + 1  # used up only once the recorder started
+        run = _ScreenRun(s, nn, f"{SCREEN}_{nn:02d}", seg)
+        self._screen_run = run
+        screen = self._screen
+        try:
+            first = await screen.start(
+                s.path, run.basename, self._screen_part_max_s,
+                on_part=lambda part: self._on_screen_part(run, part),
+                on_error=lambda message: self._on_screen_error(run, message),
+            )
+        except Exception as exc:
+            run.failed = True
+            self._screen_run = None
+            self.screen_error = f"{type(exc).__name__}: {exc}" if not str(exc) else str(exc)
+            self._events.append(ev.SCREEN_FAILED, session_id=s.session_id, clip=run.basename, reason=reason,
+                                error=self.screen_error)
+            return
+        except BaseException:
+            # Cancelled mid-start (hub shutdown): the worker thread may still bring the pipeline
+            # up, so stop it whatever happens, then let the cancellation through.
+            run.failed = True
+            self._screen_run = None
+            await asyncio.shield(screen.stop())
+            raise
+        s.screen_clips = nn
+        s.devices.setdefault(SCREEN, SessionDevice(SCREEN, None, kind="screen"))
+        self.screen_error = None
+        self._on_screen_part(run, first)
+        self._events.append(ev.SCREEN_STARTED, session_id=s.session_id, filename=first.filename,
+                            segment_index=seg.index, start_hub_ns=first.start_hub_ns, reason=reason)
+
+    async def _screen_stop(self, s: Session, reason: str) -> None:
+        """Stop the running screen clip (if it belongs to `s`) and close its parts. Lock held."""
+        run = self._screen_run
+        if run is None or run.session is not s or self._screen is None:
+            return
+        self._screen_run = None
+        try:
+            parts = await self._screen.stop()
+        except Exception as exc:
+            parts = []
+            self.screen_error = f"{type(exc).__name__}: {exc}"
+            self._events.append(ev.SCREEN_FAILED, session_id=s.session_id, clip=run.basename, reason=reason,
+                                error=self.screen_error)
+        for part in parts:
+            self._on_screen_part(run, part)
+        now = self._clock.monotonic_ns()
+        mine = [p for p in run.segment.parts if p.node_id == SCREEN and p.clip == run.clip]
+        for p in mine:
+            if p.open:  # the recorder didn't report its end: close it now
+                self._close_screen_part(p, now, None)
+        self._events.append(ev.SCREEN_STOPPED, session_id=s.session_id, filename=mine[0].filename if mine else None,
+                            files=[p.filename for p in mine], reason=reason)
+        self._save(s)
+
+    def _on_screen_part(self, run: _ScreenRun, sp: ScreenPart) -> None:
+        """A screen part opened (a split) or closed, from the recorder."""
+        if run.failed:
+            return
+        part = run.segment.find(SCREEN, sp.filename)
+        if part is None:
+            part = Part(SCREEN, SCREEN, SCREEN, run.clip, sp.index, sp.filename)
+            part.start_hub_ns, part.start_wall = sp.start_hub_ns, self._wall_at(sp.start_hub_ns)
+            run.segment.parts.append(part)
+        if sp.end_hub_ns is not None and part.open:
+            self._close_screen_part(part, sp.end_hub_ns, sp.bytes)
+        self._save(run.session)
+
+    def _close_screen_part(self, part: Part, end_hub_ns: int, nbytes: int | None) -> None:
+        """The screen writes into the session folder: a closed part is collected at once (its
+        size from the recorder, no sha256)."""
+        part.end_hub_ns, part.end_wall = end_hub_ns, self._wall_at(end_hub_ns)
+        part.bytes = nbytes
+        part.collected, part.collected_wall = True, part.end_wall
+
+    def _on_screen_error(self, run: _ScreenRun, message: str) -> None:
+        """The pipeline died while recording: log it, then stop it (screen_on stays set)."""
+        if self._screen_run is not run:
+            return
+        self.screen_error = message
+        self._events.append(ev.SCREEN_FAILED, session_id=run.session.session_id, clip=run.basename,
+                            reason="pipeline", error=message)
+
+        async def stop() -> None:
+            async with self._exclusive("screen_error"):
+                if self._screen_run is run:
+                    await self._screen_stop(run.session, "error")
+
+        self._spawn(stop())
+
+    async def shutdown(self) -> None:
+        """Hub stopping: close a running screen clip cleanly (an unfinished mp4 is unreadable).
+        Phones keep recording (AD-13); only the screen lives in this process."""
+        if self._screen_run is None:
+            return
+        # Keypad priority: waits only for the call holding the lock, not for queued ones.
+        async with self._exclusive("shutdown", PRIORITY_KEYPAD):
+            run = self._screen_run
+            if run is not None:
+                await self._screen_stop(run.session, "hub shutdown")
+
+    def _wall_at(self, hub_ns: int) -> str:
+        """Local ISO-8601 time of a hub_ns (now minus its age)."""
+        age_ns = max(0, self._clock.monotonic_ns() - hub_ns)
+        return (self._wall.local_now() - timedelta(microseconds=age_ns // 1000)).isoformat(timespec="milliseconds")
+
+    def screen_status(self) -> dict[str, Any]:
+        run = self._screen_run
+        if self._screen is None:
+            state = "unavailable"
+        elif run is not None:
+            state = "recording"
+        else:
+            state = "error" if self.screen_error else "idle"
+        recording = None
+        if run is not None:
+            first = next((p for p in run.segment.parts if p.node_id == SCREEN and p.clip == run.clip), None)
+            recording = {"clip": run.basename, "file": self._screen_file(),
+                         "start_hub_ns": first.start_hub_ns if first else None}
+        return {"label": SCREEN, "state": state, "available": self._screen is not None,
+                "reason": self._screen_unavailable, "screen_on": self.screen_on, "recording": recording,
+                "error": self.screen_error, **self._screen_info}
+
 
     # --- collection (Story 1.7) ---------------------------------------------------------------
 
@@ -610,7 +1064,9 @@ class SessionService:
         if s is None or "/" in filename or "\\" in filename or filename.startswith("."):
             return None
         part = s.find_part(None, filename)
-        return None if part is None else (s.path, part.collected)
+        if part is None or part.node_id == SCREEN:  # the screen writes in place; nothing uploads it
+            return None
+        return (s.path, part.collected)
 
     def _on_file_event(self, device: Device, msg: dict[str, Any], wall: str) -> None:
         mtype, filename = msg["type"], msg["filename"]
@@ -788,10 +1244,14 @@ class SessionService:
                 "manifest_error": s.manifest_error,
                 "pending_files": len(s.pending()),
                 "collected_files": sum(1 for p in s.parts if p.collected),
+                "user_hold": s.user_hold,
+                "resume_live": [s.devices[n].label for n in s.resume_live],
+                "pending_restart": [s.devices[n].label for n in s.pending_restart],
             }
         collecting = [self._collection_summary(c) for c in self.sessions.values()
                       if c.state is State.COLLECTING and c is not s]
-        return {"session": session, "collecting": collecting, "devices": devices, "busy": self._busy}
+        return {"session": session, "collecting": collecting, "devices": devices, "busy": self._busy,
+                "screen": self.screen_status(), "keypad": dict(self.keypad)}
 
     # --- node facts (via DeviceRegistry) ------------------------------------------------------
 
@@ -806,6 +1266,7 @@ class SessionService:
                 ev.NODE_ORPHAN_RECORDING, node_id=device.node_id, label=device.label, recording_state=copy.deepcopy(rs)
             )
         self._collect_on_reconnect(device)
+        self._restart_on_reconnect(device)
 
     def on_node_event(self, device: Device, msg: dict[str, Any]) -> None:
         mtype = msg["type"]
@@ -903,11 +1364,13 @@ class SessionService:
                             retry_s: float = AUTO_STOP_RETRY_S) -> None:
         assert self._scheduler is not None
         self._cancel_auto_stop(node_id)
+        self._timer_info[node_id] = (self._clock.monotonic_ns() + int(delay_s * 1e9), name, duration_s)
         self._timers[node_id] = self._scheduler.call_later(
             delay_s, lambda: self._auto_stop(s.session_id, node_id, duration_s, name, retry_s)
         )
 
     def _cancel_auto_stop(self, node_id: str) -> None:
+        self._timer_info.pop(node_id, None)
         timer = self._timers.pop(node_id, None)
         if timer is not None:
             timer.cancel()
@@ -917,6 +1380,7 @@ class SessionService:
         retried with backoff (retry_s, doubling up to AUTO_STOP_RETRY_MAX_S) until it works or the
         session stops recording."""
         self._timers.pop(node_id, None)
+        self._timer_info.pop(node_id, None)
         async with self._exclusive("auto_stop"):
             s = self.session
             if s is None or s.session_id != session_id or s.state is not State.RECORDING or node_id not in s.live:
@@ -942,8 +1406,9 @@ class SessionService:
 
     # --- helpers ------------------------------------------------------------------------------
 
-    def _exclusive(self, op: str) -> _Exclusive:
-        return _Exclusive(self, op)
+    def _exclusive(self, op: str, priority: int = PRIORITY_AGENT,
+                   on_slow: Callable[[str | None], None] | None = None) -> _Exclusive:
+        return _Exclusive(self, op, priority, on_slow, self._keypad_wait_s)
 
     def _active(self) -> Session:
         if self.session is None or self.session.state not in OPEN_STATES:
@@ -1026,14 +1491,63 @@ class SessionService:
             s.manifest_error = None
 
 
-class _Exclusive:
-    """`async with`: session commands queue on one lock instead of failing."""
+class _PriorityLock:
+    """One holder; waiters are served by priority (lower first), then in arrival order.
+    Nobody pre-empts the current holder."""
 
-    def __init__(self, svc: SessionService, op: str) -> None:
-        self._svc, self._op = svc, op
+    def __init__(self) -> None:
+        self._held = False
+        self._waiters: list[tuple[int, int, asyncio.Future[None]]] = []
+        self._seq = 0
+
+    def locked(self) -> bool:
+        return self._held
+
+    async def acquire(self, priority: int = PRIORITY_AGENT) -> None:
+        if not self._held and not self._waiters:
+            self._held = True
+            return
+        self._seq += 1
+        entry = (priority, self._seq, asyncio.get_running_loop().create_future())
+        self._waiters.append(entry)
+        try:
+            await entry[2]
+        except BaseException:
+            if entry in self._waiters:
+                self._waiters.remove(entry)  # cancelled while waiting
+            else:
+                self.release()  # handed the lock, but cancelled before running: pass it on
+            raise
+
+    def release(self) -> None:
+        self._waiters = [w for w in self._waiters if not w[2].done()]
+        if self._waiters:
+            best = min(self._waiters, key=lambda w: (w[0], w[1]))
+            self._waiters.remove(best)
+            best[2].set_result(None)  # stays held: handed over
+        else:
+            self._held = False
+
+
+class _Exclusive:
+    """`async with`: session commands queue on one lock instead of failing. Keypad presses take
+    priority over waiting agent calls; `on_slow(busy_op)` runs once if the wait passes slow_s."""
+
+    def __init__(self, svc: SessionService, op: str, priority: int = PRIORITY_AGENT,
+                 on_slow: Callable[[str | None], None] | None = None, slow_s: float = 0.0) -> None:
+        self._svc, self._op, self._priority = svc, op, priority
+        self._on_slow, self._slow_s = on_slow, slow_s
 
     async def __aenter__(self) -> None:
-        await self._svc._lock.acquire()
+        timer = None
+        if self._on_slow is not None:
+            on_slow = self._on_slow
+            timer = asyncio.get_running_loop().call_later(self._slow_s, lambda: on_slow(self._svc._busy))
+        try:
+            await self._svc._lock.acquire(self._priority)
+        finally:
+            if timer is not None:
+                timer.cancel()
         self._svc._busy = self._op
 
     async def __aexit__(self, *exc: object) -> None:

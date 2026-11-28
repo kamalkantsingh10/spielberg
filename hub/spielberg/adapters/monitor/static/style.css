@@ -37,6 +37,9 @@ header {
 }
 .state-recording { background: var(--rec); color: #fff; border-color: var(--rec); }
 .state-armed { color: var(--warn); border-color: var(--warn); }
+.state-paused { color: #000; background: var(--warn); border-color: var(--warn); }
+.view.screen-view { background: var(--panel-2); }
+.view.screen-view .noframe { font-size: 15px; }
 .state-collecting { color: var(--accent); border-color: var(--accent); }
 .state-done { color: var(--ok); border-color: var(--ok); }
 .markers { list-style: none; margin: 0; padding: 0; display: flex; gap: 8px; flex-wrap: wrap; min-width: 0; }

@@ -58,7 +58,7 @@ auto_collect = true
 """
 
 KEYPAD_BUTTONS = BUTTONS
-# Buttons whose meaning is configurable, and the meanings they can take (applied by Story 2.2).
+# Buttons whose meaning is configurable, and the meanings they can take (core/session.py).
 # `primary` (start/pause/resume) and `end` (double knob press) are fixed.
 KEYPAD_ACTION_BUTTONS = ("key2", "key3", "knob_press", "knob_left", "knob_right")
 KEYPAD_ACTIONS = ("screen", "marker", "none")
@@ -76,7 +76,7 @@ class KeypadConfig:
             "KEY_F17": "knob_left", "KEY_F18": "knob_right",
         }
     )
-    # button -> action; buttons not listed do nothing. Proposal, not yet confirmed by Kamal.
+    # button -> action; buttons not listed do nothing (logged only). Kamal's mapping, 2026-11-28.
     actions: dict[str, str] = field(default_factory=lambda: {"key2": "screen", "key3": "marker"})
     knob_debounce_s: float = 0.15
     double_press_ms: float = 700.0

@@ -14,9 +14,11 @@ S = 1_000_000_000
 
 
 def test_location_pattern_and_names():
-    assert location_pattern("/v/s1", "screen", "mp4") == "/v/s1/screen_%02d.mp4"
-    assert part_filename("screen", 1, "mp4") == "screen_01.mp4"
-    assert part_filename("screen", 123, "mkv") == "screen_123.mkv"
+    assert location_pattern("/v/s1", "screen_03", "mp4") == "/v/s1/screen_03_p%d.mp4"
+    # AD-8-like: the first part is the clip name, a split appends _p2, _p3, ...
+    assert part_filename("screen_03", 1, "mp4") == "screen_03.mp4"
+    assert part_filename("screen_03", 2, "mp4") == "screen_03_p2.mp4"
+    assert part_filename("screen_01", 123, "mkv") == "screen_01_p123.mkv"
 
 
 @pytest.mark.parametrize("bad", ["", "a/b", "../x", "x%02d", "has space", ".hidden"])
@@ -27,35 +29,37 @@ def test_bad_basenames(bad: str):
 
 def test_part_book_maps_running_time_to_hub_ns():
     base = 5_000 * S
-    book = PartBook("screen", "mp4", base)
+    book = PartBook("screen_01", "mp4", base)
     p1 = book.opened("/out/screen_01.mp4", 0)
     assert p1 == ScreenPart(1, "screen_01.mp4", base, base, None)
     c1 = book.closed("/out/screen_01.mp4", 600 * S)
-    p2 = book.opened("/out/screen_02.mp4", 600 * S)
-    c2 = book.closed("/out/screen_02.mp4", 754 * S + 5)
+    p2 = book.opened("/out/screen_01_p2.mp4", 600 * S)
+    c2 = book.closed("/out/screen_01_p2.mp4", 754 * S + 5)
     assert c1 == ScreenPart(1, "screen_01.mp4", base, base, base + 600 * S)
-    assert c2 == ScreenPart(2, "screen_02.mp4", base, base + 600 * S, base + 754 * S + 5)
+    assert c2 == ScreenPart(2, "screen_01_p2.mp4", base, base + 600 * S, base + 754 * S + 5)
     assert p2.end_hub_ns is None
     assert book.parts == [c1, c2]
     assert c2.start_hub_ns == c1.end_hub_ns  # contiguous: no gap between parts
 
 
 def test_part_book_rejects_foreign_files_and_unopened_parts():
-    book = PartBook("screen", "mp4", 0)
+    book = PartBook("screen_01", "mp4", 0)
     with pytest.raises(ValueError):
         book.opened("/out/other_01.mp4", 0)
     with pytest.raises(ValueError):
         book.opened("/out/screen_01.mkv", 0)
+    with pytest.raises(ValueError):
+        book.opened("/out/screen_01_p1.mp4", 0)  # part 1 has no suffix
     with pytest.raises(ValueError):
         book.closed("/out/screen_01.mp4", 0)
 
 
 def test_close_open_parts_after_a_crash():
     book = PartBook("s", "mkv", 10)
-    book.opened("/o/s_01.mkv", 0)
-    book.closed("/o/s_01.mkv", 5)
-    book.opened("/o/s_02.mkv", 5)
-    assert book.close_open_parts(99) == [ScreenPart(2, "s_02.mkv", 10, 15, 99)]
+    book.opened("/o/s.mkv", 0)
+    book.closed("/o/s.mkv", 5)
+    book.opened("/o/s_p2.mkv", 5)
+    assert book.close_open_parts(99) == [ScreenPart(2, "s_p2.mkv", 10, 15, 99)]
     assert all(p.end_hub_ns is not None for p in book.parts)
 
 
@@ -87,11 +91,21 @@ def test_pipeline_description_needs_gi():
 def test_real_screen_recording(tmp_path: Path):
     from spielberg.adapters.screen.recorder import GstScreenRecorder
 
+    seen: list[ScreenPart] = []
+
     async def run() -> list[ScreenPart]:
         rec = GstScreenRecorder()
-        await rec.start(str(tmp_path), "screen", 600)
-        await asyncio.sleep(3)
-        return await rec.stop()
+        await rec.start(str(tmp_path), "screen_01", 2, on_part=seen.append)  # 2 s parts: expect a split
+        await asyncio.sleep(5)
+        parts = await rec.stop()
+        await asyncio.sleep(0.1)  # let the last on_part callbacks run
+        return parts
 
     parts = asyncio.run(run())
-    assert parts and (tmp_path / parts[0].filename).stat().st_size > 0
+    # The split arrives through on_part: opened (no end yet), then closed with its size.
+    assert any(p.filename == "screen_01_p2.mp4" and p.end_hub_ns is None for p in seen)
+    assert any(p.filename == "screen_01_p2.mp4" and p.end_hub_ns is not None and p.bytes for p in seen)
+    assert parts and parts[0].filename == "screen_01.mp4"
+    assert [p.filename for p in parts[1:2]] == ["screen_01_p2.mp4"]
+    for p in parts:
+        assert p.end_hub_ns is not None and p.bytes == (tmp_path / p.filename).stat().st_size > 0

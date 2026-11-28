@@ -23,8 +23,8 @@ On first start it writes `~/.config/spielberg/hub.toml` with the defaults:
 | `mcp_port` | `8766` | MCP for the agent: `http://127.0.0.1:8766/mcp` (loopback only, by design) |
 | `monitor_port` | `8767` | Your monitor page: `http://127.0.0.1:8767` (loopback only) |
 | `preview_client_window_s`, `preview_renew_s` | `5`, `3` | Optional (not in the generated file): how long after its last poll the monitor page counts as open, and how often `preview.start` is renewed |
-| `default_session_dir` | `~/Videos/spielberg` | Where keypad-started sessions go (later stories) |
-| `command_timeout_s` | `10` | How long the hub waits for a phone to answer a command before `DEVICE_OFFLINE` |
+| `default_session_dir` | `~/Videos/spielberg` | Where keypad-started sessions go (and `create_session` without a folder) |
+| `command_timeout_s` | `10` | How long the hub waits for a phone to answer a command before `DEVICE_OFFLINE`; a keypad press waiting longer than this for a running agent call logs `keypad.waiting` |
 | `snapshot_timeout_s` | `5` | How long `get_snapshot` waits for the phone's JPEG upload before `DEVICE_OFFLINE` "snapshot timed out" |
 | `auto_collect` | `true` | After `end_session`, collect every clip into the session folder by itself (`ended -> collecting -> done`); `false` waits for `collect_files` |
 
@@ -73,6 +73,12 @@ space where the session folder lives. Each camera that ever connected gets a til
 - health (battery, thermal, free storage) as "—" until Epic 4 reports them;
 - offline cameras are greyed out with their last frame dimmed.
 
+After the cameras comes a **screen** tile (no preview): `screen on` / `screen off` (key 2),
+**● REC** with `screen_<NN>.mp4` and a timer while it records, fps and codec from `[screen]`,
+and `unavailable: <reason>` (greyed) when the hub has no screen recorder. The header also shows
+`keypad connected` / `keypad disconnected` (hover for the detail, e.g. the missing udev rule),
+and the state badge reads `paused` after a keypad pause.
+
 The page polls `GET /api/monitor` (JSON) every 500 ms and loads `GET /frame/{node_id}.jpg?seq=N`
 when a newer frame exists. If a poll fails or takes over 2 s, the tiles dim under a "stale"
 banner and the REC timers freeze (greyed) until the hub answers again. Polling `/api/monitor`
@@ -92,14 +98,14 @@ With the fake node (`tools/fake_node.py`) the tile shows its tiny grey 16×9 fra
 | `list_devices()` | Every phone that ever connected, with its capability report and current settings |
 | `get_events(since_seq)` | Events after `since_seq`, in order (the guaranteed delivery path) |
 | `create_session(folder=None, planned_duration_s=14400)` | Makes `<folder>/<session_id>/` (absolute folder, default `default_session_dir`; `session_id` = local `YYYYMMDD-HHMMSS`, `-2`, `-3` if taken), sends every connected camera `camera.configure` (4K/30 HEVC or its best format), writes `manifest.json` + `clips.csv`. State `armed` |
-| `start_recording(name, devices=None, duration_s=None)` | Starts a named clip on those labels (`None` = every connected camera; `[]` is refused). A camera already recording gets `INVALID_STATE`. Each camera records `<name>_<label>_<NN>.mov`. With `duration_s` the hub stops them by itself (event `record.auto_stop`, retried with backoff up to every 5 s if the stop fails); a manual stop first cancels that. The first call moves the session to `recording` |
-| `stop_recording(devices=None)` | Stops those cameras. The session stays `recording` with an empty live set, so markers still work. With no session recording, `stop_recording([label])` stops a phone that reported an orphan recording (event `node.orphan_recording`) |
-| `add_marker(text)` | `{text, hub_ns}`, only while `recording` |
-| `end_session()` | Stops every live camera, then `ended`. From `armed` it cancels the session: nothing was recorded, so it goes straight to `done` (history `armed, ended, done`), with or without `auto_collect`. Otherwise, with `auto_collect` it then moves to `collecting` and sends each camera `collect.request` for its clips (result `collect: [{device, ok, files} \| {device, error, files}]`); the session is `done` when every clip is in the folder, verified |
+| `start_recording(name, devices=None, duration_s=None)` | Starts a named clip on those labels (`None` = every connected camera; `[]` is refused). A camera already recording gets `INVALID_STATE`. Each camera records `<name>_<label>_<NN>.mov`. With `duration_s` the hub stops them by itself (event `record.auto_stop`, retried with backoff up to every 5 s if the stop fails); a manual stop first cancels that. The first call moves the session to `recording`. `USER_PAUSED` while Kamal has paused from the keypad |
+| `stop_recording(devices=None)` | Stops those cameras. The session stays `recording` with an empty live set, so markers still work. While `paused` it takes those cameras out of the set the keypad resume restarts. With no session recording, `stop_recording([label])` stops a phone that reported an orphan recording (event `node.orphan_recording`) |
+| `add_marker(text)` | `{text, hub_ns}`, only while `recording` or `paused` |
+| `end_session()` | Stops every live camera and the screen, then `ended` (also from `paused`). From `armed` it cancels the session: nothing was recorded, so it goes straight to `done` (history `armed, ended, done`), with or without `auto_collect`. Otherwise, with `auto_collect` it then moves to `collecting` and sends each camera `collect.request` for its clips (result `collect: [{device, ok, files} \| {device, error, files}]`); the session is `done` when every clip is in the folder, verified |
 | `collect_files(session_id=None)` | Re-sends `collect.request` for the clips of that session (default: the latest) that aren't collected yet; starts the collection of an `ended` session. Returns `{session_id, state, pending: [{device, filename, failed?}], collected, requests}`; `failed` is the last reason (`missing on the phone`, `sha256 mismatch ...`). `INVALID_STATE` while the session is open, `UNSUPPORTED` for an unknown id |
 | `configure_camera(device, lens=None, zoom=None, zoom_duration_s=1.0, focus_lock=None, exposure_lock=None, white_balance_lock=None, width=None, height=None, fps=None, codec=None)` | Lens, zoom, locks and/or format on one camera; only the fields given change. `lens` is a lens id from the report (= zoom to its `zoom_factor`); `zoom` is in user units (0.5 = ultra-wide, 1 = wide); lens or zoom, not both. `zoom_duration_s` is how long the move takes (0 = instant, max 30). Locks: `true` locks, `false` = continuous auto. The format is all four fields or none. Checked against the report first (`UNSUPPORTED`, nothing sent); a format change while that camera records is `INVALID_STATE`. Lens, zoom and locks work mid-recording. Returns `{device, ok, applied}` and records the change in the manifest's `settings_changes` (with a session) and as event `settings.changed` |
 | `get_snapshot(device, max_width=640, quality=0.7)` | One low-res JPEG of what that camera sees (the clip's orientation and zoom), idle or recording, without disturbing the clip. `max_width` 160-1920, `quality` 0.3-0.95. Returns MCP image content (`image/jpeg`) plus text JSON `{device, width, height, bytes, hub_ns, zoom, settings}`; `zoom` is the commanded zoom (during a ramp the frame may lag). Kept in memory only (latest per device, cleared on disconnect), never written to disk; events `snapshot.taken` (no image data) and `snapshot.failed` (`reason`: `timeout`, `refused`, `disconnected`, `rejected_upload` with `status`). Errors: `DEVICE_OFFLINE` (unknown/offline device, a disconnect while waiting, or no upload within `snapshot_timeout_s`: "snapshot timed out"), `UNSUPPORTED` (bad argument), `INVALID_STATE` (the phone's camera isn't ready) |
-| `get_status()` | Session state, live set, segment, `manifest_error`, `pending_files` / `collected_files`, older sessions still `collecting`, and each device's connection, current clip, settings (format, zoom, locks) and `last_snapshot` `{hub_ns, width, height}` (or null) |
+| `get_status()` | Session state, live set, segment, `user_hold`, `resume_live` and `pending_restart` (keypad pause/resume), `manifest_error`, `pending_files` / `collected_files`, older sessions still `collecting`, and each device's connection, current clip, settings (format, zoom, locks) and `last_snapshot` `{hub_ns, width, height}` (or null). `screen`: `{label: "screen", state: unavailable\|idle\|recording\|error, available, reason, screen_on, recording: {clip, file, start_hub_ns} \| null, error, codec, container, fps, audio, part_max_s}` (`reason` says why it is unavailable). `keypad`: `{connected, detail, hub_ns}` |
 
 Session calls queue on one lock (they never interleave or fail for being busy), and the
 per-device commands inside a call run concurrently. A camera that ends its clip by itself
@@ -188,24 +194,30 @@ env -u PYTHONPATH uv venv --system-site-packages --python /usr/bin/python3.12
 env -u PYTHONPATH uv sync          # keeps include-system-site-packages = true in .venv/pyvenv.cfg
 ```
 
+(An existing venv can also be switched in place: set `include-system-site-packages = true` in
+`.venv/pyvenv.cfg`, then `env -u PYTHONPATH uv sync`. That is how the main checkout's venv was
+switched, without deleting it under a running hub.) Check with
+`env -u PYTHONPATH uv run python -c "import gi"`.
+
 Always run with `env -u PYTHONPATH` so the ROS paths from `/opt/ros` don't leak in. Packages
 in the venv still win over system ones. Only `spielberg/adapters/screen/recorder.py` imports
-`gi`; the rest of the hub and the tests run without it (the gi test is skipped if it's missing).
+`gi`; the rest of the hub and the tests run without it (the gi test is skipped if it's missing,
+and the hub then reports the screen unavailable).
 System packages the recorder uses: `gstreamer1.0-pipewire` (`pipewiresrc`),
 `gstreamer1.0-plugins-bad` (`vah264enc`/`vah265enc`/`vapostproc`), `gstreamer1.0-libav`
 (`avenc_aac`), `gstreamer1.0-pulseaudio` (`pulsesrc`).
 
-## Keypad (Epic 2 groundwork, not wired into the session yet)
+## Keypad (Stories 2.1, 2.2)
 
 The pad is the CH57x macro pad with **3 keys and 1 clickable knob** (LED backlight), USB
 `1189:8890`. It exposes three event nodes (two keyboard, one mouse); the hub grabs **all** of
 them exclusively with python-evdev, so no keystroke reaches the focused app.
 
-| On the pad | Sends | Reported button | Meaning (decided in Story 2.2) |
+| On the pad | Sends | Reported button | Meaning |
 | --- | --- | --- | --- |
 | key 1 | F13 | `primary` | start / pause / resume |
-| key 2 | F14 | `key2` | `[keypad.actions]`, proposal `screen` (screen toggle) |
-| key 3 | F15 | `key3` | `[keypad.actions]`, proposal `marker` |
+| key 2 | F14 | `key2` | `[keypad.actions]`, default `screen` (screen toggle) |
+| key 3 | F15 | `key3` | `[keypad.actions]`, default `marker` |
 | knob press, twice within 700 ms | F16 F16 | `end` | end the session |
 | knob press, once | F16 | `knob_press` | logged only (emitted after the 700 ms window) |
 | knob turn left / right | F17 / F18 | `knob_left` / `knob_right` | logged only; detents < 150 ms apart arrive as one event with `count` |
@@ -214,6 +226,39 @@ Only key-downs count (key-up and autorepeat are ignored). Each press is
 `KeyPress(button, hub_ns, count)`; the pad appearing or disappearing is
 `KeypadConnection(connected, hub_ns, detail)`. The device is polled every second, so an unplug
 and replug is re-grabbed automatically.
+
+The hub grabs the pad when it starts. If the pad is missing or unreadable, the hub runs anyway
+and `get_status` / the monitor show `keypad disconnected` (with the reason). What each press
+does (AD-2; the keypad always wins over the agent):
+
+- **key 1:** with no open session it creates one in `default_session_dir`, makes every
+  connected camera live and records clip `shoot` (`shoot_iphone17_01.mov`; with no camera the
+  session still starts). In `armed` it starts every connected camera (name `shoot`). In
+  `recording` it **pauses**: every live clip and the screen stop, the session is `paused` with
+  `user_hold`, and the agent's `start_recording` gets `USER_PAUSED`. In `paused` it **resumes**:
+  a new segment, the cameras live before the pause restart with their last clip name
+  (`shoot_iphone17_02.mov`) and what was left of a `duration_s` auto-stop, and the screen
+  restarts if it is on. A camera whose stop failed at the pause may still be recording (AD-13):
+  it is left alone, reported as `not_stopped` in `session.paused`, and not restarted. A camera
+  offline at the resume goes into `pending_restart` and is restarted when it reconnects while
+  the session still records (event `session.restarted`).
+- **knob double-press:** ends the session from `armed`, `recording` or `paused`, exactly like
+  `end_session` (then collecting -> done). Otherwise logged only.
+- **key 2 (`screen`):** toggles `screen_on`. While recording the screen starts / stops at once;
+  otherwise it applies at the next start or resume.
+- **key 3 (`marker`):** a marker `keypad` while `recording` or `paused`; otherwise logged only.
+- knob single press and turns, and `"none"`: logged only.
+
+Every press is its own event: `keypad.primary`, `keypad.end`, `keypad.key2`, `keypad.key3`,
+`keypad.knob_press`, `keypad.knob_left`, `keypad.knob_right`, each with `count`, `press_hub_ns`
+and `action` (`start`, `pause`, `resume`, `end`, `screen on`, `screen off`, `marker`, or
+`ignored: <reason>`). Also logged: `keypad.connected` / `keypad.disconnected`,
+`session.paused` / `session.resumed`, `screen.on` / `screen.off`, `screen.started` /
+`screen.stopped` (with the filename) and `screen.failed`. The per-camera results of a pause or
+resume are in `session.paused` / `session.resumed`; the `keypad.primary` event points to it
+with `event_seq`. A press goes ahead of every agent call that is waiting for the session lock:
+it waits only for the call running now, and is never dropped. If that wait passes
+`command_timeout_s`, `keypad.waiting` is logged (the press still runs afterwards).
 
 ### 1. Program the pad (once)
 
@@ -271,14 +316,25 @@ key2 = "screen"
 key3 = "marker"
 ```
 
-## Screen recorder (Epic 2 groundwork, not wired into the session yet)
+## Screen recorder (Story 2.3)
 
 Records the primary monitor with no dialog through the Mutter ScreenCast D-Bus API
 (`CreateSession` → `RecordMonitor("", cursor embedded)` → `Start` → `PipeWireStreamAdded`), into
 `pipewiresrc` → `videorate` (constant 30 fps; `keepalive-time` repeats frames on a static
 screen) → `vapostproc` → `vah264enc` (or `vah265enc`) → `splitmuxsink`, with the default
 PulseAudio/PipeWire source (`pulsesrc` → `avenc_aac`, or `opusenc` for mkv) in the same file.
-Files are `<basename>_01.mp4`, `_02`, ... split every `part_max_s` (default 600 s).
+Files are `<basename>.mp4`, then `<basename>_p2.mp4`, `_p3`, ... split every `part_max_s`
+(default 600 s).
+
+In a session the screen is the keypad-only pseudo-device `screen`: it records while the session
+is `recording` and key 2 has turned `screen_on` on. Each run is one clip `screen_<NN>.mp4` (NN
+counts per session; a pause and resume gives `screen_01.mp4`, `screen_02.mp4`), written straight
+into the session folder. Its parts go into the manifest and `clips.csv` (camera `screen`) with
+the recorder's hub times and sizes, already `collected` (no sha256, no upload). If the recorder
+fails, `screen.failed` is logged, `get_status` shows `screen.state: "error"` with the message,
+and `screen_on` stays set (the next start or resume tries again). Without `gi` the hub runs
+without it and reports `screen.state: "unavailable"`. When the hub stops it closes a running
+screen clip cleanly.
 
 The pipeline runs on the system monotonic clock with a base time the adapter sets itself, so
 each part's start and end are `base_time + running time` = hub `CLOCK_MONOTONIC` ns, the same
@@ -296,6 +352,29 @@ at `30/1`, about 47 Mbit/s at the encoder's default rate control.
 
 `hub.toml`: `[screen] part_max_s = 600`, `codec = "h264"` (or `"h265"`), `container = "mp4"` (or
 `"mkv"`), `audio = true`. There is no MCP tool for the screen (AD-2: keypad only).
+
+If Mutter answers `Session creation inhibited`, something (a locked screen, or another
+screen-sharing session) is blocking screen casts; unlock / stop sharing and try again.
+
+## Run a shoot from the keypad (manual test)
+
+With the hub running (`env -u PYTHONPATH uv run spielberg-hub`), the iPhone connected, the pad
+plugged in and the monitor page open (`http://127.0.0.1:8767`):
+
+| Press | Expect |
+| --- | --- |
+| key 1 | header `recording`; the iPhone tile shows `● REC shoot_iphone17_01.mov` |
+| key 2 | screen tile `screen on`, `● REC screen_01.mp4` |
+| key 1 | header `paused`; both REC badges go off |
+| key 1 | header `recording`; `shoot_iphone17_02.mov` and `screen_02.mp4` |
+| key 3 | a `keypad` marker in the header |
+| knob twice (within 0.7 s) | `collecting` with the iPhone uploading, then `done` |
+
+Then check the folder (`ls ~/Videos/spielberg/<session_id>/`): `manifest.json`, `clips.csv`,
+`shoot_iphone17_01.mov`, `shoot_iphone17_02.mov`, `screen_01.mp4`, `screen_02.mp4`. Every press
+is in the events (`keypad.primary` ×3, `keypad.key2`, `keypad.key3`, `keypad.end`), e.g. with the
+agent's `get_events` or in the hub log (`journalctl --user -u spielberg-hub | grep keypad.`).
+While paused, an agent `start_recording` must answer `USER_PAUSED`.
 
 ## Install as a user service
 

@@ -52,7 +52,8 @@ async def main() -> int:
 
     rec = GstScreenRecorder(codec=args.codec, container=args.container, audio=not args.no_audio)
     closed: list[ScreenPart] = []
-    first = await rec.start(args.out, args.basename, args.part_max, on_part=closed.append)
+    first = await rec.start(args.out, args.basename, args.part_max,
+                            on_part=lambda p: closed.append(p) if p.end_hub_ns is not None else None)
     print(json.dumps({"event": "started", **asdict(first)}), flush=True)
     await asyncio.sleep(args.seconds)
     parts = await rec.stop()

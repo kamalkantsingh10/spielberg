@@ -11,6 +11,7 @@ asyncio loop.
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import logging
 import os
 import threading
@@ -24,7 +25,7 @@ from gi.repository import Gio, GLib, Gst  # noqa: E402
 
 from spielberg.core.ports import ScreenPart, ScreenRecorderError  # noqa: E402
 
-from .parts import CONTAINER_EXT, PartBook, location_pattern  # noqa: E402
+from .parts import CONTAINER_EXT, PartBook, location_pattern, part_filename  # noqa: E402
 
 log = logging.getLogger(__name__)
 
@@ -147,6 +148,7 @@ class GstScreenRecorder:
         self._book: PartBook | None = None
         self._eos = threading.Event()
         self._error: str | None = None
+        self._dir = ""
         self._lock = threading.Lock()
 
     @property
@@ -160,6 +162,7 @@ class GstScreenRecorder:
         basename: str,
         part_max_s: float,
         on_part: Callable[[ScreenPart], None] | None = None,
+        on_error: Callable[[str], None] | None = None,
     ) -> ScreenPart:
         loop = asyncio.get_running_loop()
 
@@ -167,19 +170,33 @@ class GstScreenRecorder:
             if on_part:
                 loop.call_soon_threadsafe(on_part, part)
 
-        return await asyncio.to_thread(self._start_sync, output_dir, basename, part_max_s, deliver)
+        def failed(message: str) -> None:
+            if on_error:
+                loop.call_soon_threadsafe(on_error, message)
+
+        return await asyncio.to_thread(self._start_sync, output_dir, basename, part_max_s, deliver, failed)
 
     async def stop(self) -> list[ScreenPart]:
         return await asyncio.to_thread(self._stop_sync)
 
     # -- blocking implementation -------------------------------------------------------------------
 
-    def _start_sync(self, output_dir: str, basename: str, part_max_s: float, deliver: Callable[[ScreenPart], None]) -> ScreenPart:
+    def _sized(self, part: ScreenPart) -> ScreenPart:
+        """The closed part with its file size (None if the file can't be read)."""
+        try:
+            size = os.path.getsize(os.path.join(self._dir, part.filename))
+        except OSError:
+            size = None
+        return dataclasses.replace(part, bytes=size)
+
+    def _start_sync(self, output_dir: str, basename: str, part_max_s: float, deliver: Callable[[ScreenPart], None],
+                    failed: Callable[[str], None]) -> ScreenPart:
         if self._pipeline is not None:
             raise ScreenRecorderError("already recording")
         ext = CONTAINER_EXT[self.container]
         location = location_pattern(output_dir, basename, ext)
         os.makedirs(output_dir, exist_ok=True)
+        self._dir = output_dir
         _ensure_glib_loop()
         self._cast = MutterScreenCast()
         node = self._cast.start()
@@ -192,6 +209,9 @@ class GstScreenRecorder:
         mux = pipeline.get_by_name("mux")
         mux.set_property("location", location)
         mux.set_property("start-index", 1)
+        # Name every fragment ourselves: <basename>.<ext>, then <basename>_p2.<ext>, ... (AD-8-like).
+        mux.connect("format-location",
+                    lambda _mux, fragment_id: os.path.join(output_dir, part_filename(basename, fragment_id, ext)))
         mux.set_property("max-size-time", int(part_max_s * 1e9))
         if self.container == "mkv":
             mux.set_property("muxer", Gst.ElementFactory.make("matroskamux", None))
@@ -225,8 +245,10 @@ class GstScreenRecorder:
                             if not first:
                                 first.append(part)
                                 opened.set()
+                            else:
+                                deliver(part)  # a split: the next part of the same clip
                         else:
-                            part = self._book.closed(loc, rt)
+                            part = self._sized(self._book.closed(loc, rt))
                             log.info("screen: part closed %s", part.filename)
                             deliver(part)
             elif msg.type == Gst.MessageType.EOS:
@@ -236,6 +258,8 @@ class GstScreenRecorder:
                 self._error = f"{msg.src.get_name()}: {err.message}"
                 log.error("screen: pipeline error %s (%s)", self._error, debug)
                 self._eos.set()
+                if first:  # failed while recording (a start failure raises from start instead)
+                    failed(self._error)
                 opened.set()
 
         bus = pipeline.get_bus()
@@ -273,4 +297,4 @@ class GstScreenRecorder:
         if book is None:
             return []
         book.close_open_parts(time.clock_gettime_ns(time.CLOCK_MONOTONIC))
-        return book.parts
+        return [self._sized(p) for p in book.parts]

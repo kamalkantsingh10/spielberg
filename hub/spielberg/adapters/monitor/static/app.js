@@ -4,6 +4,7 @@
 const POLL_MS = 500;
 const STALE_S = 3;
 const tiles = new Map(); // node_id -> {el, img, shownSeq, loading}
+let screenTile = null; // the screen pseudo-device: no preview, keypad-only
 
 const $ = (id) => document.getElementById(id);
 
@@ -151,6 +152,54 @@ function updateTile(t, d) {
   t.health.textContent = `battery ${dash(h.battery)} · thermal ${dash(h.thermal)} · storage ${h.free_storage == null ? "—" : bytes(h.free_storage)}`;
 }
 
+function makeScreenTile() {
+  const t = {};
+  t.el = el("section", "tile screen");
+  const head = el("div", "tile-head");
+  t.label = el("span", "label", "screen");
+  t.model = el("span", "model", "keypad key 2");
+  t.conn = el("span", "conn");
+  head.append(t.label, t.model, t.conn);
+  const view = el("div", "view screen-view");
+  t.note = el("span", "noframe", "no preview");
+  t.rec = el("div", "rec");
+  t.rec.hidden = true;
+  view.append(t.note, t.rec);
+  const body = el("div", "body");
+  const r1 = el("div", "row");
+  t.clip = el("span", "clip");
+  r1.append(el("span", "k", "clip"), t.clip);
+  const r2 = el("div", "row");
+  t.format = el("span", "mono");
+  r2.append(el("span", "k", "screen"), t.format);
+  body.append(r1, r2);
+  t.el.append(head, view, body);
+  return t;
+}
+
+function updateScreenTile(t, sc) {
+  const available = sc.state !== "unavailable";
+  t.el.classList.toggle("offline", !available);
+  t.el.classList.toggle("recording", !!sc.recording);
+  t.conn.textContent = !available ? "unavailable" : (sc.screen_on ? "screen on" : "screen off");
+  t.conn.className = "conn " + (available && sc.screen_on ? "on" : "off");
+  if (!available) t.note.textContent = `unavailable: ${sc.reason || "no recorder"}`;
+  else if (sc.error) t.note.textContent = `error: ${sc.error}`;
+  else t.note.textContent = "no preview";
+  if (sc.recording) {
+    t.rec.hidden = false;
+    t.rec.replaceChildren(document.createTextNode("● REC"), el("span", "mono", mmss(sc.recording.elapsed_s)));
+    t.clip.className = "clip live";
+    t.clip.textContent = `● ${sc.recording.file || sc.recording.clip}  ${mmss(sc.recording.elapsed_s)}`;
+  } else {
+    t.rec.hidden = true;
+    t.clip.className = "clip idle";
+    t.clip.textContent = sc.screen_on ? "idle (records while the session records)" : "idle";
+  }
+  const codec = sc.codec ? String(sc.codec).toUpperCase() : "—";
+  t.format.textContent = `${sc.fps || "—"} fps · ${codec}${sc.container ? " · " + sc.container : ""}`;
+}
+
 function renderHeader(data) {
   const s = data.session;
   const state = $("session-state");
@@ -172,6 +221,10 @@ function renderHeader(data) {
     $("session-elapsed").textContent = "";
     $("markers").replaceChildren();
   }
+  const kp = data.hub.keypad;
+  $("keypad").textContent = kp && kp.connected ? "keypad connected" : "keypad disconnected";
+  $("keypad").className = "conn " + (kp && kp.connected ? "on" : "off");
+  $("keypad").title = kp ? kp.detail || "" : "";
   const disk = data.hub.disk;
   $("disk").textContent = disk ? `hub disk ${bytes(disk.free_bytes)} free` : "hub disk —";
   $("disk").title = disk ? disk.path : "";
@@ -194,7 +247,12 @@ function render(data) {
   for (const [id, t] of tiles) {
     if (!seen.has(id)) { t.el.remove(); tiles.delete(id); }
   }
-  $("empty").hidden = data.devices.length > 0;
+  if (data.screen) {
+    if (!screenTile) screenTile = makeScreenTile();
+    if (grid.lastElementChild !== screenTile.el) grid.append(screenTile.el); // last, after the cameras
+    updateScreenTile(screenTile, data.screen);
+  }
+  $("empty").hidden = data.devices.length > 0 || !!data.screen;
 }
 
 // A failed or slow poll: everything on screen is stale. Tiles dim and the REC timers visibly

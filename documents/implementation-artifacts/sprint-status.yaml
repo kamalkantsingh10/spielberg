@@ -29,7 +29,7 @@
 # - Dev moves story to 'review', then runs code-review (fresh context, different LLM recommended)
 # - Retrospective appends its action items to action_items; the status view surfaces open ones
 generated: 11-28-2026 00:36
-last_updated: 11-28-2026 11:59
+last_updated: 11-28-2026 12:21
 project: spielberg
 project_key: NOKEY
 tracking_system: file-system
@@ -46,10 +46,10 @@ development_status:
   1-8-kamals-monitor-page-shows-every-camera-live: review
   epic-1-retrospective: optional
 
-  epic-2: backlog
-  2-1-the-hub-reads-the-keypad-exclusively: backlog
-  2-2-start-pause-resume-and-end-the-shoot-from-the-keypad: backlog
-  2-3-a-keypad-button-records-the-screen-with-no-dialog: backlog
+  epic-2: in-progress
+  2-1-the-hub-reads-the-keypad-exclusively: review
+  2-2-start-pause-resume-and-end-the-shoot-from-the-keypad: review
+  2-3-a-keypad-button-records-the-screen-with-no-dialog: review
   epic-2-retrospective: optional
 
   epic-3: backlog

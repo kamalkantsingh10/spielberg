@@ -138,7 +138,7 @@ async def scenario(hub: Hub) -> None:
 def test_io_matrix(tmp_path: Path):
     cfg_path = tmp_path / "hub.toml"
     cfg_path.write_text(f"node_port = {free_port()}\nmcp_port = {free_port()}\nmonitor_port = {free_port()}\n")
-    hub = Hub(load_config(cfg_path), advertise=False)
+    hub = Hub(load_config(cfg_path), advertise=False, hardware=False)
 
     async def main():
         task = asyncio.create_task(hub.serve(install_signals=False))
@@ -164,7 +164,7 @@ def test_port_in_use_exits_nonzero(tmp_path: Path):
         busy.listen()
         cfg_path = tmp_path / "hub.toml"
         cfg_path.write_text(f"node_port = {busy.getsockname()[1]}\nmcp_port = {free_port()}\nmonitor_port = {free_port()}\n")
-        hub = Hub(load_config(cfg_path), advertise=False)
+        hub = Hub(load_config(cfg_path), advertise=False, hardware=False)
 
         async def main():
             await asyncio.wait_for(hub.serve(install_signals=False), 10)

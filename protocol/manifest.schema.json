@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://spielberg.local/protocol/manifest.schema.json",
   "title": "Session manifest (manifest.json)",
-  "description": "Written only by the hub core (AD-6), validated against this schema, and replaced atomically after every change, together with clips.csv. Lives in <folder>/<session_id>/ next to the clips. All timing is the hub's clock: a part starts and ends at the hub_ns when part.started / part.ended arrived; *_wall are the same moments in local ISO-8601 for humans. Device times, if a node sends them, are stored raw and unused.",
+  "description": "Written only by the hub core (AD-6), validated against this schema, and replaced atomically after every change, together with clips.csv. Lives in <folder>/<session_id>/ next to the clips. All timing is the hub's clock: a part starts and ends at the hub_ns when part.started / part.ended arrived; *_wall are the same moments in local ISO-8601 for humans. Device times, if a node sends them, are stored raw and unused. The screen pseudo-device (keypad-only, AD-2) appears under devices and parts as node_id \"screen\" with label \"screen\": its clips are screen_<NN>.<ext> (splits screen_<NN>_p2.<ext>, ...), written straight into the session folder, so its parts are collected: true at once with their size and no sha256.",
   "type": "object",
   "required": [
     "manifest_version",
@@ -63,9 +63,9 @@
     },
     "devices": {
       "type": "object",
-      "description": "Every camera that took part, keyed by node_id (AD-12).",
+      "description": "Every camera that took part, keyed by node_id (AD-12), plus \"screen\" for the screen pseudo-device when it recorded.",
       "propertyNames": {
-        "$ref": "#/$defs/node_id"
+        "$ref": "#/$defs/device_key"
       },
       "additionalProperties": {
         "type": "object",
@@ -124,6 +124,13 @@
                 }
               }
             ]
+          },
+          "kind": {
+            "enum": [
+              "camera",
+              "screen"
+            ],
+            "description": "camera (a phone node) or screen (the hub's screen recorder, key \"screen\")."
           }
         }
       }
@@ -178,7 +185,7 @@
               "additionalProperties": false,
               "properties": {
                 "node_id": {
-                  "$ref": "#/$defs/node_id"
+                  "$ref": "#/$defs/device_key"
                 },
                 "label": {
                   "type": "string"
@@ -186,7 +193,7 @@
                 "name": {
                   "type": "string",
                   "pattern": "^[a-z0-9-]{1,40}$",
-                  "description": "Sanitised clip name from start_recording(name=...)."
+                  "description": "Sanitised clip name from start_recording(name=...); \"shoot\" for a keypad-started session; \"screen\" for the screen."
                 },
                 "clip": {
                   "type": "integer",
@@ -196,7 +203,7 @@
                 "part": {
                   "type": "integer",
                   "minimum": 1,
-                  "description": "1, or 2, 3... when the node split the clip."
+                  "description": "1, or 2, 3... when the node (or the screen recorder, every part_max_s) split the clip."
                 },
                 "filename": {
                   "type": "string",
@@ -254,7 +261,7 @@
                 },
                 "collected": {
                   "type": "boolean",
-                  "description": "True once the file is in the session folder, verified by size and SHA-256 (Story 1.7)."
+                  "description": "True once the file is in the session folder, verified by size and SHA-256 (Story 1.7). Screen parts are true as soon as they close (written in place, no sha256)."
                 },
                 "sha256": {
                   "type": [
@@ -342,6 +349,10 @@
           }
         }
       }
+    },
+    "user_hold": {
+      "type": "boolean",
+      "description": "Keypad pause (AD-2): true while the session is paused from the keypad; the agent's start_recording then fails with USER_PAUSED. Pauses and resumes are in state_history (paused / recording)."
     }
   },
   "$defs": {
@@ -367,6 +378,17 @@
         "collecting",
         "done"
       ]
+    },
+    "device_key": {
+      "oneOf": [
+        {
+          "$ref": "#/$defs/node_id"
+        },
+        {
+          "const": "screen"
+        }
+      ],
+      "description": "A camera's node_id, or \"screen\" for the screen pseudo-device."
     }
   }
 }

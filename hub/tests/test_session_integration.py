@@ -148,13 +148,13 @@ async def scenario(hub: Hub, folder: Path) -> None:
         await task
 
 
-def run_hub(tmp_path: Path, body, extra: str = "") -> None:
+def run_hub(tmp_path: Path, body, extra: str = "", **hub_kwargs) -> None:
     cfg_path = tmp_path / "hub.toml"
     cfg_path.write_text(
         f"node_port = {free_port()}\nmcp_port = {free_port()}\nmonitor_port = {free_port()}\ncommand_timeout_s = 0.5\n"
         f"default_session_dir = \"{tmp_path / 'default'}\"\n" + extra
     )
-    hub = Hub(load_config(cfg_path), advertise=False)
+    hub = Hub(load_config(cfg_path), advertise=False, hardware=False, **hub_kwargs)
 
     async def main():
         task = asyncio.create_task(hub.serve(install_signals=False))

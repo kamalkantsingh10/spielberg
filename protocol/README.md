@@ -25,7 +25,7 @@ the same change as every implementation it affects.
 | `messages/collect.request.schema.json` | hub -> node: `{session_id, files:[{filename, start_hub_ns?}]}`; reply at once, then upload each file (`http.md`) |
 | `messages/file.complete.schema.json` | node -> hub: `{session_id, filename, bytes, sha256}` after a file's last chunk; the hub verifies, then the file is collected |
 | `messages/file.failed.schema.json` | node -> hub: `{session_id, filename, reason}`: missing on the phone, or the upload gave up |
-| `manifest.schema.json` | `manifest.json` in each session folder: session, devices by `node_id`, state history, segments -> parts (named clips, with `collected`, `sha256`, `collected_wall`), markers, settings_changes |
+| `manifest.schema.json` | `manifest.json` in each session folder: session, devices by `node_id` (plus `screen`), state history, segments -> parts (named clips, with `collected`, `sha256`, `collected_wall`), markers, settings_changes, `user_hold` |
 | `errors.json` | The AD-10 error object `{code, message, device?}` and the list of codes |
 | `http.md` | HTTP routes for binaries (snapshots, preview frames, clip uploads) |
 | `examples/` | Example frames, e.g. the real iPhone 17 Pro `capabilities.report` captured from the phone on 2026-11-28 (schema-tested in `hub/tests/`) |
@@ -174,6 +174,18 @@ one is still collecting; file and part events route to their own session by `ses
 atomically (temp file + rename) after every change. `clips.csv` has one row per clip file:
 `name,camera,file,start_wall,end_wall,duration_s,start_hub_ns,end_hub_ns,collected` (the end
 fields are empty while it is recording; `collected` is `yes` or `no`).
+
+**Keypad pause and the screen (Stories 2.2, 2.3).** Nothing on the wire changes: a keypad pause
+just sends `record.stop` to the live cameras, and the resume sends `record.start` with a new
+segment index and the next clip number (`shoot_iphone17_01.mov` -> `shoot_iphone17_02.mov`).
+The manifest's `user_hold` is true while paused; the pauses and resumes are in `state_history`
+(`paused`, `recording`). The hub's screen recorder is a pseudo-device: it appears under
+`devices` as `"screen": {label: "screen", model: null, configured: null, kind: "screen"}` and
+its parts have `node_id` and `label` `screen`, name `screen`, files `screen_<NN>.mp4` (NN per
+session; a split every `part_max_s` adds `_p2`, `_p3`, with `part` 2, 3). It writes straight
+into the session folder, so each part is `collected: true` as soon as it closes, with its size
+and no `sha256`; it is never in a `collect.request`. `clips.csv` lists it with camera `screen`.
+No wire message reaches the screen.
 
 ## Example handshake
 

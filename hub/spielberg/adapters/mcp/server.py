@@ -49,7 +49,11 @@ def build_mcp(
             "end_session; the clips then upload into the session folder by themselves (state collecting -> done; "
             "collect_files retries what is missing). configure_camera changes lens, zoom (with a speed) and locks on one camera, "
             "also mid-recording; get_snapshot shows you the framing (a low-res JPEG), idle or recording. Devices are named by label (e.g. iphone17). Multi-device calls return one "
-            "result per device, [{device, ok} | {device, error}]. Errors are {code, message, device?}."
+            "result per device, [{device, ok} | {device, error}]. Errors are {code, message, device?}. "
+            "Kamal's keypad also runs the shoot and always wins: a keypad pause puts the session in 'paused' "
+            "and start_recording then fails with USER_PAUSED until he resumes from the keypad (stop_recording, "
+            "add_marker, configure_camera, get_snapshot and end_session still work). The screen recording "
+            "('screen' in get_status) is keypad-only; no tool starts or stops it."
         ),
     )
 
@@ -95,7 +99,7 @@ def build_mcp(
         in the session. duration_s: the hub stops these cameras by itself after that many seconds
         (a manual stop_recording first cancels it). The first call moves the session to
         'recording'. Returns a result per device with its file; an unknown or offline label gives
-        DEVICE_OFFLINE, the others proceed.
+        DEVICE_OFFLINE, the others proceed. USER_PAUSED while Kamal has paused from the keypad.
         """
         return await _run(sessions.start_recording(devices, name, duration_s))
 
@@ -111,7 +115,8 @@ def build_mcp(
 
     @mcp.tool()
     def add_marker(text: str) -> dict[str, Any]:
-        """Add a marker stamped with hub time (hub_ns). Only while the session is 'recording'."""
+        """Add a marker stamped with hub time (hub_ns). Only while the session is 'recording' or
+        'paused'."""
         try:
             return sessions.add_marker(text)
         except HubError as err:
@@ -188,9 +193,15 @@ def build_mcp(
 
     @mcp.tool()
     def get_status() -> dict[str, Any]:
-        """Session state, live set, current segment, manifest write errors, and each device's
-        connection, recording state (from the node's part events) and current settings
-        (format, zoom, locks), plus last_snapshot {hub_ns, width, height} (no image) or null."""
+        """Session state, live set, current segment, user_hold (keypad pause) and resume_live,
+        manifest write errors, and each device's connection, recording state (from the node's
+        part events) and current settings (format, zoom, locks), plus last_snapshot {hub_ns,
+        width, height} (no image) or null. `screen` is the keypad-only screen pseudo-device
+        {label: "screen", state: unavailable|idle|recording|error, available, reason (why
+        unavailable), screen_on, recording: {clip, file, start_hub_ns} or null, error, codec,
+        container, fps, audio, part_max_s}; `keypad` is the pad's connection {connected, detail,
+        hub_ns}. session.pending_restart lists cameras offline at a keypad resume, restarted when
+        they reconnect."""
         status = sessions.status()
         for d in status["devices"]:
             d["last_snapshot"] = snapshots.last_snapshot(d["node_id"])

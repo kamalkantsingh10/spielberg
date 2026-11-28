@@ -1,5 +1,9 @@
 """Composition root: wires the core to its adapters and runs the three listeners (node port, MCP,
-monitor page) plus the preview lease loop in one asyncio loop (AD-3)."""
+monitor page), the preview lease loop and the keypad loop in one asyncio loop (AD-3).
+
+The keypad and the screen recorder are optional hardware: with the pad absent or unreadable the
+hub runs and reports the keypad disconnected; without PyGObject (`gi`) or GStreamer it runs
+without screen recording and reports the screen unavailable."""
 
 from __future__ import annotations
 
@@ -9,6 +13,7 @@ import logging
 import signal
 from collections.abc import Iterator
 from dataclasses import dataclass
+from typing import Any
 
 import uvicorn
 from starlette.applications import Starlette
@@ -24,6 +29,7 @@ from .adapters.scheduler import AsyncioScheduler
 from .adapters.storage.manifest import FileStorage
 from .config import HubConfig
 from .core.events import Event, EventLog
+from .core.ports import Keypad, ScreenRecorder
 from .core.preview import FrameStore, PreviewLeases
 from .core.registry import DeviceRegistry
 from .core.session import SessionService
@@ -33,6 +39,7 @@ log = logging.getLogger("spielberg.hub")
 event_log = logging.getLogger("spielberg.events")
 
 NODE_HOST = "0.0.0.0"
+KEYPAD_RESTART_S = 2.0
 
 
 class _Server(uvicorn.Server):
@@ -62,10 +69,41 @@ def _log_event(event: Event) -> None:
     event_log.info(event.type, extra={"event": event.to_dict()})
 
 
+def _make_keypad(config: HubConfig, clock: MonotonicClock) -> tuple[Keypad | None, str]:
+    """The real evdev keypad, or None and why not."""
+    try:
+        from .adapters.keypad.evdev_keypad import EvdevKeypad
+        from .adapters.keypad.mapping import KeyMap
+
+        k = config.keypad
+        return EvdevKeypad(clock, KeyMap.from_names(k.key_map), k.vid, k.pid, knob_debounce_s=k.knob_debounce_s,
+                           double_press_ms=k.double_press_ms), ""
+    except Exception as exc:  # e.g. evdev missing or a bad key name: the hub still runs
+        log.warning("keypad unavailable", extra={"error": f"{type(exc).__name__}: {exc}"})
+        return None, f"keypad unavailable: {type(exc).__name__}: {exc}"
+
+
+def _make_screen(config: HubConfig) -> tuple[ScreenRecorder | None, str]:
+    """The real Mutter + GStreamer recorder, or None and why not (no gi, no GStreamer)."""
+    try:
+        from .adapters.screen.recorder import GstScreenRecorder
+
+        sc = config.screen
+        return GstScreenRecorder(codec=sc.codec, container=sc.container, audio=sc.audio), ""
+    except Exception as exc:  # ImportError (no gi in the venv), ValueError (no Gst typelib)
+        log.warning("screen recording unavailable", extra={"error": f"{type(exc).__name__}: {exc}"})
+        return None, f"{type(exc).__name__}: {exc}"
+
+
 @dataclass
 class Hub:
     config: HubConfig
     advertise: bool = True
+    # Real hardware (the USB keypad, the screen recorder). Tests pass hardware=False and inject
+    # fakes through keypad / screen instead.
+    hardware: bool = True
+    keypad: Keypad | None = None
+    screen: ScreenRecorder | None = None
 
     def __post_init__(self) -> None:
         self.clock = MonotonicClock()
@@ -74,12 +112,28 @@ class Hub:
         self.schemas = ProtocolSchemas()
         self.nodes = NodeEndpoint(self.registry, self.schemas, command_timeout_s=self.config.command_timeout_s)
         self.storage = FileStorage(self.schemas)
+        keypad_detail = "keypad disabled (hardware=False)"
+        if self.keypad is None and self.hardware:
+            self.keypad, keypad_detail = _make_keypad(self.config, self.clock)
+        screen_reason = "screen recording disabled (hardware=False)"
+        if self.screen is None and self.hardware:
+            self.screen, screen_reason = _make_screen(self.config)
+        sc = self.config.screen
+        screen_info: dict[str, Any] = {"codec": sc.codec, "container": sc.container,
+                                       "fps": getattr(self.screen, "fps", None), "audio": sc.audio,
+                                       "part_max_s": sc.part_max_s}
         self.sessions = SessionService(
             self.clock, self.clock, self.events, self.registry, link=self.nodes, storage=self.storage,
             scheduler=AsyncioScheduler(),
             default_folder=str(self.config.default_session_dir),
             auto_collect=self.config.auto_collect,
+            screen=self.screen, screen_part_max_s=sc.part_max_s, screen_info=screen_info,
+            screen_unavailable=screen_reason,
+            keypad_actions=self.config.keypad.actions,
+            keypad_wait_s=self.config.command_timeout_s,
         )
+        if self.keypad is None:
+            self.sessions.keypad["detail"] = keypad_detail
         self.snapshots = SnapshotService(
             self.clock, self.events, self.registry, link=self.nodes, timeout_s=self.config.snapshot_timeout_s
         )
@@ -149,6 +203,7 @@ class Hub:
             asyncio.create_task(_serve(self.monitor_server), name="monitor-server"),
         ]
         previews: asyncio.Task[None] | None = None
+        keypad: asyncio.Task[None] | None = None
         try:
             while not self.started:
                 done = [t for t in tasks if t.done()]
@@ -160,6 +215,9 @@ class Hub:
                 previews = asyncio.create_task(self.nodes.run_preview_leases(self.leases, self.clock),
                                                name="preview-leases")
                 previews.add_done_callback(_log_crash)
+                if self.keypad is not None:
+                    keypad = asyncio.create_task(self._keypad_loop(), name="keypad")
+                    keypad.add_done_callback(_log_crash)
             if self.started and self.advertiser is not None:
                 try:
                     await self.advertiser.start()
@@ -171,6 +229,7 @@ class Hub:
             if previews is not None:
                 previews.cancel()
                 await asyncio.gather(previews, return_exceptions=True)
+            await self._shutdown_hardware(keypad)
             if self.advertiser is not None:
                 with contextlib.suppress(Exception):
                     await self.advertiser.stop()
@@ -184,3 +243,31 @@ class Hub:
         if failures or not self.started:
             raise SystemExit(1)
         log.info("hub stopped")
+
+    async def _keypad_loop(self) -> None:
+        """Feed every keypad press and connection change to the session core, in order. If the
+        loop crashes, the keypad shows disconnected with the reason and the loop restarts."""
+        assert self.keypad is not None
+        while True:
+            try:
+                async for item in self.keypad.events():
+                    await self.sessions.on_keypad(item)
+                return  # close(): the iterator ended
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                reason = f"keypad loop crashed: {type(exc).__name__}: {exc}; restarting in {KEYPAD_RESTART_S:g} s"
+                log.exception("keypad loop crashed")
+                self.sessions.keypad = {"connected": False, "detail": reason, "hub_ns": self.clock.monotonic_ns()}
+                await asyncio.sleep(KEYPAD_RESTART_S)
+
+    async def _shutdown_hardware(self, keypad: asyncio.Task[None] | None) -> None:
+        """Release the pad's grab and close a running screen recording cleanly."""
+        if self.keypad is not None:
+            with contextlib.suppress(Exception):
+                await self.keypad.close()
+        if keypad is not None:
+            keypad.cancel()
+            await asyncio.gather(keypad, return_exceptions=True)
+        with contextlib.suppress(Exception):
+            await self.sessions.shutdown()
