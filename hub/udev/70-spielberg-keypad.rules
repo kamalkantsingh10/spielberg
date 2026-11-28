@@ -1,0 +1,7 @@
+# Spielberg keypad (CH57x macro pad, USB 1189:8890). Gives the logged-in user (uaccess) access:
+# - the input event nodes, so the hub can read and exclusively grab the pad without the input group
+SUBSYSTEM=="input", ATTRS{idVendor}=="1189", ATTRS{idProduct}=="8890", TAG+="uaccess"
+# - the hidraw nodes and the raw USB device, so ch57x-keyboard-tool can program it without root
+#   (the tool talks to the device through libusb, i.e. the usb subsystem node)
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="1189", ATTRS{idProduct}=="8890", TAG+="uaccess"
+SUBSYSTEM=="usb", ATTR{idVendor}=="1189", ATTR{idProduct}=="8890", TAG+="uaccess"

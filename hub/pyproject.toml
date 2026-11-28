@@ -4,6 +4,7 @@ version = "0.1.0"
 description = "Spielberg hub daemon: accepts camera nodes and serves MCP to the cameraman agent"
 requires-python = ">=3.12,<3.13"
 dependencies = [
+    "evdev==2.0.*",
     "ifaddr==0.2.0",
     "jsonschema==4.26.0",
     "mcp==2.3.0",

@@ -5,8 +5,10 @@ from __future__ import annotations
 import math
 import os
 import tomllib
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
+
+from spielberg.core.ports import BUTTONS
 
 DEFAULT_TOML = """\
 # Spielberg hub settings. Restart the hub after editing.
@@ -28,7 +30,61 @@ snapshot_timeout_s = 5
 
 # After end_session, collect every clip into the session folder by itself (collect_files retries).
 auto_collect = true
+
+# Optional (defaults shown). The USB keypad and the screen recorder.
+# [keypad]
+# vid = "1189"
+# pid = "8890"
+# knob_debounce_s = 0.15   # knob detents closer than this coalesce into one event with a count
+# double_press_ms = 700    # two knob presses within this = "end"; one press = "knob_press"
+# [keypad.map]             # key the pad sends -> button it reports
+# KEY_F13 = "primary"      # key 1: start / pause / resume
+# KEY_F14 = "key2"
+# KEY_F15 = "key3"
+# KEY_F16 = "knob_press"
+# KEY_F17 = "knob_left"
+# KEY_F18 = "knob_right"
+# [keypad.actions]         # what key2/key3 do: "screen", "marker" or "none"
+# key2 = "screen"
+# key3 = "marker"
+# [screen]
+# part_max_s = 600
+# codec = "h264"        # or "h265"
+# container = "mp4"     # or "mkv"
+# audio = true
 """
+
+KEYPAD_BUTTONS = BUTTONS
+# Buttons whose meaning is configurable, and the meanings they can take (applied by Story 2.2).
+# `primary` (start/pause/resume) and `end` (double knob press) are fixed.
+KEYPAD_ACTION_BUTTONS = ("key2", "key3", "knob_press", "knob_left", "knob_right")
+KEYPAD_ACTIONS = ("screen", "marker", "none")
+
+
+@dataclass(frozen=True)
+class KeypadConfig:
+    vid: int = 0x1189
+    pid: int = 0x8890
+    # evdev key name -> button. The pad is programmed to send F13-F18 (keypad/ch57x-config.yaml):
+    # keys 1-3 -> F13-F15, knob press -> F16, knob ccw/cw -> F17/F18.
+    key_map: dict[str, str] = field(
+        default_factory=lambda: {
+            "KEY_F13": "primary", "KEY_F14": "key2", "KEY_F15": "key3", "KEY_F16": "knob_press",
+            "KEY_F17": "knob_left", "KEY_F18": "knob_right",
+        }
+    )
+    # button -> action; buttons not listed do nothing. Proposal, not yet confirmed by Kamal.
+    actions: dict[str, str] = field(default_factory=lambda: {"key2": "screen", "key3": "marker"})
+    knob_debounce_s: float = 0.15
+    double_press_ms: float = 700.0
+
+
+@dataclass(frozen=True)
+class ScreenConfig:
+    part_max_s: float = 600.0
+    codec: str = "h264"
+    container: str = "mp4"
+    audio: bool = True
 
 
 @dataclass(frozen=True)
@@ -40,6 +96,8 @@ class HubConfig:
     snapshot_timeout_s: float = 5.0
     auto_collect: bool = True
     path: Path | None = None
+    keypad: KeypadConfig = field(default_factory=KeypadConfig)
+    screen: ScreenConfig = field(default_factory=ScreenConfig)
 
 
 def default_config_path() -> Path:
@@ -77,6 +135,8 @@ def load_config(path: Path | None = None) -> HubConfig:
         snapshot_timeout_s=snapshot_timeout,
         auto_collect=auto_collect,
         path=path,
+        keypad=_keypad(data.get("keypad", {}), path),
+        screen=_screen(data.get("screen", {}), path),
     )
 
 
@@ -84,6 +144,68 @@ def _seconds(value: object, path: Path, name: str) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value <= 0:
         raise ValueError(f"{path}: {name} must be a positive number")
     return float(value)
+
+def _keypad(data: object, path: Path) -> KeypadConfig:
+    if not isinstance(data, dict):
+        raise ValueError(f"{path}: [keypad] must be a table")
+    defaults = KeypadConfig()
+
+    def usb_id(name: str, default: int) -> int:
+        value = data.get(name)
+        if value is None:
+            return default
+        try:
+            parsed = int(value, 16) if isinstance(value, str) else None
+        except ValueError:
+            parsed = None
+        if parsed is None or not 0 <= parsed <= 0xFFFF:
+            raise ValueError(f'{path}: keypad.{name} must be a 4-digit hex string like "1189", got {value!r}')
+        return parsed
+
+    key_map = data.get("map", defaults.key_map)
+    if not isinstance(key_map, dict) or not all(
+        isinstance(k, str) and v in KEYPAD_BUTTONS for k, v in key_map.items()
+    ):
+        raise ValueError(f"{path}: [keypad.map] must map key names to one of {', '.join(KEYPAD_BUTTONS)}")
+    actions = data.get("actions", defaults.actions)
+    if not isinstance(actions, dict) or not all(
+        k in KEYPAD_ACTION_BUTTONS and v in KEYPAD_ACTIONS for k, v in actions.items()
+    ):
+        raise ValueError(
+            f"{path}: [keypad.actions] maps {', '.join(KEYPAD_ACTION_BUTTONS)} to one of {', '.join(KEYPAD_ACTIONS)}"
+        )
+
+    def number(name: str, default: float, hi: float) -> float:
+        value = data.get(name, default)
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not 0 <= value <= hi:
+            raise ValueError(f"{path}: keypad.{name} must be a number 0-{hi}")
+        return float(value)
+
+    return KeypadConfig(
+        vid=usb_id("vid", defaults.vid), pid=usb_id("pid", defaults.pid), key_map=dict(key_map),
+        actions=dict(actions),
+        knob_debounce_s=number("knob_debounce_s", defaults.knob_debounce_s, 2),
+        double_press_ms=number("double_press_ms", defaults.double_press_ms, 2000),
+    )
+
+
+def _screen(data: object, path: Path) -> ScreenConfig:
+    if not isinstance(data, dict):
+        raise ValueError(f"{path}: [screen] must be a table")
+    defaults = ScreenConfig()
+    part_max_s = data.get("part_max_s", defaults.part_max_s)
+    if isinstance(part_max_s, bool) or not isinstance(part_max_s, (int, float)) or not math.isfinite(part_max_s) or part_max_s <= 0:
+        raise ValueError(f"{path}: screen.part_max_s must be a positive number")
+    codec = data.get("codec", defaults.codec)
+    if codec not in ("h264", "h265"):
+        raise ValueError(f'{path}: screen.codec must be "h264" or "h265"')
+    container = data.get("container", defaults.container)
+    if container not in ("mp4", "mkv"):
+        raise ValueError(f'{path}: screen.container must be "mp4" or "mkv"')
+    audio = data.get("audio", defaults.audio)
+    if not isinstance(audio, bool):
+        raise ValueError(f"{path}: screen.audio must be true or false")
+    return ScreenConfig(part_max_s=float(part_max_s), codec=codec, container=container, audio=audio)
 
 
 def _port(value: object, name: str) -> int:
