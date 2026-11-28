@@ -232,6 +232,9 @@ So that a shot is captured without Kamal touching the phone.
 **And** both calls return a result per device
 **And** the manifest records the segment and the part `iphone17_s001_p01.mov`, with device timestamps from the first and last written frames
 
+**Given** hub control works end to end
+**Then** the iOS app's local Record button (the Story 1.1 test control) is removed. The screen shows the preview, the hub connection and recording status, and the current zoom. Recording is controlled only from the hub (Kamal, 2026-11-28).
+
 **When** the agent calls `add_marker("hammer hit")` during recording
 **Then** the manifest holds the marker with its hub timestamp
 
