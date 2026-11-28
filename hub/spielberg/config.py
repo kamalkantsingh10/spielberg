@@ -30,7 +30,7 @@ command_timeout_s = 10
 # vid = "1189"
 # pid = "8890"
 # knob_debounce_s = 0.15   # knob detents closer than this coalesce into one event with a count
-# double_press_ms = 400    # two knob presses within this = "end"; one press = "knob_press"
+# double_press_ms = 700    # two knob presses within this = "end"; one press = "knob_press"
 # [keypad.map]             # key the pad sends -> button it reports
 # KEY_F13 = "primary"      # key 1: start / pause / resume
 # KEY_F14 = "key2"
@@ -70,7 +70,7 @@ class KeypadConfig:
     # button -> action; buttons not listed do nothing. Proposal, not yet confirmed by Kamal.
     actions: dict[str, str] = field(default_factory=lambda: {"key2": "screen", "key3": "marker"})
     knob_debounce_s: float = 0.15
-    double_press_ms: float = 400.0
+    double_press_ms: float = 700.0
 
 
 @dataclass(frozen=True)

@@ -130,8 +130,8 @@ them exclusively with python-evdev, so no keystroke reaches the focused app.
 | key 1 | F13 | `primary` | start / pause / resume |
 | key 2 | F14 | `key2` | `[keypad.actions]`, proposal `screen` (screen toggle) |
 | key 3 | F15 | `key3` | `[keypad.actions]`, proposal `marker` |
-| knob press, twice within 400 ms | F16 F16 | `end` | end the session |
-| knob press, once | F16 | `knob_press` | logged only (emitted after the 400 ms window) |
+| knob press, twice within 700 ms | F16 F16 | `end` | end the session |
+| knob press, once | F16 | `knob_press` | logged only (emitted after the 700 ms window) |
 | knob turn left / right | F17 / F18 | `knob_left` / `knob_right` | logged only; detents < 150 ms apart arrive as one event with `count` |
 
 Only key-downs count (key-up and autorepeat are ignored). Each press is
@@ -182,7 +182,7 @@ key and the knob: nothing must type into the focused window. Without the rule it
 vid = "1189"
 pid = "8890"
 knob_debounce_s = 0.15
-double_press_ms = 400
+double_press_ms = 700
 [keypad.map]          # evdev key name -> button
 KEY_F13 = "primary"
 KEY_F14 = "key2"

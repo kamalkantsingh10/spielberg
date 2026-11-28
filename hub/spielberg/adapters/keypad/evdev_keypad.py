@@ -53,7 +53,7 @@ class EvdevKeypad:
         pid: int = 0x8890,
         poll_s: float = 1.0,
         knob_debounce_s: float = 0.15,
-        double_press_ms: float = 400.0,
+        double_press_ms: float = 700.0,
         sysfs: Path = Path("/sys/class/input"),
     ) -> None:
         self._clock = clock
