@@ -22,3 +22,6 @@
 - source_spec: `documents/implementation-artifacts/spec-1-3-iphone-joins-hub.md`
   summary: Add a check that the capabilities.report the Swift code actually produces passes protocol/ schemas (not only the hand-written example).
   evidence: test_capabilities_fixture.py validates a static JSON file. A Swift-side rename or type change would pass tests and fail only on the device. Mitigated by replacing the fixture with the real on-device report.
+- source_spec: `documents/implementation-artifacts/spec-1-4-agent-records-session.md`
+  summary: Epic 5 clock sync must sample phone↔hub offsets while cameras are idle too, not only while recording.
+  evidence: Kamal's model (2026-11-28) is short agent-chosen shots, with cameras mostly off. Shots that start cold mid-session still need accurate hub_ns for the editor's timeline.

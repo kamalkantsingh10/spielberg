@@ -5,6 +5,7 @@ created: '2026-11-28'
 status: 'in-progress'
 route: 'dispatch'
 review_loop_iteration: 0
+baseline_commit: 'f9029bd9369ee71112ff79944a8d20bf6f38f4d1'
 context:
   - '{project-root}/documents/implementation-artifacts/epic-1-context.md'
   - '{project-root}/documents/planning-artifacts/architecture/architecture-spielberg-2026-11-28/ARCHITECTURE-SPINE.md'
@@ -48,6 +49,7 @@ context:
 - **MCP tools:**
   - `create_session(folder, planned_duration_s=14400)` → `{session_id, path, state}`. `session_id` is the hub's local time as `YYYYMMDD-HHMMSS`. It creates `<folder>/<session_id>/`, sends every connected camera an explicit default `camera.configure` (3840×2160, 30 fps, HEVC, or the highest format in its report), and writes the manifest.
   - `start_recording(devices: list[str] | None)` and `stop_recording(devices)` take labels, with `None` meaning every connected camera. Each returns a result per device, `[{device, ok | error}]`. An unknown or offline label returns `DEVICE_OFFLINE`.
+  - **Short agent-chosen shots (Kamal, 2026-11-28):** `start_recording` also takes `duration_s` (the hub auto-stops those devices after it; a manual stop cancels the timer; logged as event `record.auto_stop`) and `take` (an optional shot name stored on the resulting parts in the manifest). The final edit is about 3 minutes cut from a 3-hour session, so cameras are mostly off and the agent picks the shots.
   - `add_marker(text)` works only while `recording`.
   - `end_session()` stops every live device first, then moves to `ended`.
   - `get_status()` returns the session state, the live set, the segment, and the devices' recording state.
