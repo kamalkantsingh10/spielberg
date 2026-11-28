@@ -1,0 +1,14 @@
+# Editor
+.vscode/
+
+# Claude Code local settings
+.claude/settings.local.json
+
+# BMAD generated render cache
+_bmad/render/
+
+# Swift / xtool build output
+.build/
+xtool/
+*.ipa
+.swiftpm/
