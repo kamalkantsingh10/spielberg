@@ -342,6 +342,14 @@ Kamal starts, pauses/resumes and ends the shoot from the keypad. A pause holds a
 
 ### Story 2.1: The hub reads the keypad exclusively
 
+> **Mapping changed again (Kamal, 2026-11-28, later):** this supersedes the mapping below.
+> - **Key 1:** start (resumes if paused).
+> - **Key 2:** pause / resume.
+> - **Key 3:** stop / end, single press.
+> - **Knob press:** screen recording toggle.
+> - **No marker from the keypad.** Knob turns are logged only.
+> - **Config:** all of it is set in `[keypad.actions]`.
+>
 > **Hardware and mapping (Kamal, 2026-11-28):**
 > - **Pad:** a CH57x 3 keys + clickable knob model with LED backlight (USB `1189:8890`).
 > - **Key 1:** start / pause / resume, on one key.
