@@ -25,6 +25,12 @@ xtool --version   # 1.24.0
 idevice_id -l     # lists the iPhone's UDID
 ```
 
+Troubleshooting:
+- **`xtool setup` fails with "Could not find executable 'swiftc'"**: the terminal was opened before swiftly was set up. Open a new one and rerun `xtool sdk install <path to Xcode.xip>`.
+- **`Mux error (-8)` or `lockdown error -8` from `ideviceinfo` / usbmuxd logs**: try a different USB port. On this machine, changing the port fixed it.
+- **Phone listed but pairing fails**: delete the stale record `/var/lib/lockdown/<UDID>.plist` with sudo, then replug the phone while it's unlocked and tap Trust.
+- **No Developer Mode toggle on the iPhone**: it only appears after a dev tool tries to install an app. Run `xtool dev` once; the install fails, and then the toggle shows up in Settings → Privacy & Security.
+
 Notes:
 - Free Apple ID signing expires after **7 days**. Re-run `xtool dev` weekly to re-sign.
 - xtool's Apple ID login has broken between releases before, so expect an occasional re-sign failure.
