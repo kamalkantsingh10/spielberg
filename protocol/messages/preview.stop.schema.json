@@ -1,0 +1,15 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://spielberg.local/protocol/messages/preview.stop.schema.json",
+  "title": "preview.stop (hub -> node)",
+  "description": "Stop pushing preview frames now (the last monitor page went away). The node replies reply {ok:true}, also when no preview is running. Without it the preview stops anyway when the preview.start ttl lapses.",
+  "allOf": [{ "$ref": "envelope.schema.json" }],
+  "type": "object",
+  "required": ["v", "type", "id"],
+  "additionalProperties": false,
+  "properties": {
+    "v": true,
+    "type": { "const": "preview.stop" },
+    "id": true
+  }
+}

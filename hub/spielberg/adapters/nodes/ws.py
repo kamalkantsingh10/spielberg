@@ -1,7 +1,8 @@
 """Node link: Starlette WebSocket at /node. Decodes and validates frames, feeds the core, and
 implements the NodeLink port: hub -> node commands with replies correlated by id (AD-4).
-Also serves the HTTP binary routes on the same port: snapshot uploads and resumable clip
-uploads (protocol/http.md)."""
+Also serves the HTTP binary routes on the same port: snapshot uploads, monitor preview frames
+and resumable clip uploads (protocol/http.md), and runs the preview lease loop that sends
+preview.start / preview.stop while the monitor page is open (Story 1.8)."""
 
 from __future__ import annotations
 
@@ -20,6 +21,8 @@ from starlette.routing import Route, WebSocketRoute
 from starlette.websockets import WebSocket, WebSocketDisconnect
 
 from ...core.errors import DEVICE_OFFLINE, UNSUPPORTED, HubError
+from ...core.ports import Clock
+from ...core.preview import MAX_PREVIEW_BYTES, FrameStore, PreviewLeases, preview_start
 from ...core.registry import PROTOCOL_VERSION, REPLY_TYPES, DeviceRegistry, NodeConnection, Phase, check_major
 from ...core.snapshots import MAX_BYTES, TOO_LARGE, SnapshotService
 from ..protocol_schemas import ProtocolSchemas
@@ -70,11 +73,17 @@ class NodeEndpoint:
         self.snapshots: SnapshotService | None = None  # set by the composition root
         self.sessions: SessionService | None = None  # set by the composition root (clip uploads)
         self.storage: FileStorage | None = None
+        self.frames: FrameStore | None = None  # set by the composition root (monitor previews)
+        self.clock: Clock | None = None  # stamps preview frames; set with `frames`
+        self.leases: PreviewLeases | None = None  # only a leased node may push previews
+        self._preview_wake = asyncio.Event()
+        self._preview_tasks: set[asyncio.Task[None]] = set()
 
     def routes(self) -> list[WebSocketRoute | Route]:
         return [
             WebSocketRoute("/node", self.handle),
             Route("/snapshots/{request_id}", self.put_snapshot, methods=["PUT"]),
+            Route("/preview/{node_id}", self.put_preview, methods=["PUT"]),
             Route("/sessions/{session_id}/files/{filename}", self.clip_file, methods=["HEAD", "PUT"]),
         ]
 
@@ -159,6 +168,93 @@ class NodeEndpoint:
                 drained += len(chunk)
                 if drained > DRAIN_LIMIT:
                     break
+
+    # --- HTTP: PUT /preview/{node_id} (protocol/http.md) ------------------------------------
+
+    async def put_preview(self, request: Request) -> Response:
+        node_id = request.path_params["node_id"]
+        peer = f"{request.client.host}:{request.client.port}" if request.client else None
+        device = self.registry.get(node_id)
+        frames = self.frames
+        # Only a connected node holding a lease, uploading from the host its WebSocket comes from.
+        allowed = (
+            frames is not None and self.clock is not None and self.leases is not None
+            and device is not None and device.connected and self.leases.is_leased(node_id)
+            and request.client is not None and device.peer is not None
+            and device.peer.rsplit(":", 1)[0] == request.client.host
+        )
+        content_type = request.headers.get("content-type")
+        status = frames.check(allowed, content_type) if frames is not None else 404
+        body = bytearray()
+        if status is None:
+            length = request.headers.get("content-length")
+            if length is not None and length.isdigit() and int(length) > MAX_PREVIEW_BYTES:
+                status = TOO_LARGE
+            else:
+                try:
+                    async for chunk in request.stream():
+                        body += chunk
+                        if len(body) > MAX_PREVIEW_BYTES:
+                            status = TOO_LARGE
+                            break
+                except ClientDisconnect:
+                    return Response(status_code=400)
+        if status is None:
+            assert frames is not None
+            status = frames.check(allowed, content_type, bytes(body))
+        if status is not None:
+            await self._drain(request)
+            log.warning("preview upload rejected", extra={"peer": peer, "node_id": node_id, "status": status})
+            return Response(status_code=status)
+        assert frames is not None and self.clock is not None
+        frames.put(node_id, bytes(body), self.clock.monotonic_ns())
+        return Response(status_code=204)
+
+    # --- preview leases: preview.start / preview.stop while a monitor page is open ----------
+
+    def wake_previews(self) -> None:
+        """A monitor client polled: plan at once instead of waiting for the next tick."""
+        self._preview_wake.set()
+
+    async def run_preview_leases(self, leases: PreviewLeases, clock: Clock, interval_s: float = 1.0) -> None:
+        """Runs until cancelled: about once a second (or when woken) send what `leases.plan` says.
+        Commands run as their own tasks, so a slow phone never holds up the others."""
+        self.leases = leases
+        try:
+            while True:
+                starts, stops = leases.plan(clock.monotonic_ns(), [d.node_id for d in self.registry.connected()])
+                for nid in starts:
+                    self._spawn_preview(leases, clock, nid, preview_start())
+                for nid in stops:
+                    self._spawn_preview(leases, clock, nid, {"type": "preview.stop"})
+                self._preview_wake.clear()
+                with contextlib.suppress(TimeoutError):
+                    await asyncio.wait_for(self._preview_wake.wait(), interval_s)
+        finally:
+            tasks = list(self._preview_tasks)
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+    def _spawn_preview(self, leases: PreviewLeases, clock: Clock, node_id: str, msg: dict[str, Any]) -> None:
+        async def send() -> None:
+            error: str | None = None
+            try:
+                await self.command(node_id, msg)
+                if msg["type"] == "preview.stop":
+                    log.info("preview stopped", extra={"node_id": node_id})
+            except HubError as err:
+                error = f"{err.code}: {err.message}"
+            finally:
+                backoff = leases.done(node_id, msg["type"], error, clock.monotonic_ns())
+            if error is not None:
+                # Once per failure; a refused start backs off 30-60 s, so this is once per back-off.
+                log.warning("preview command failed", extra={"node_id": node_id, "command": msg["type"],
+                                                             "reason": error, "backoff_s": backoff})
+
+        task = asyncio.create_task(send())
+        self._preview_tasks.add(task)
+        task.add_done_callback(self._preview_tasks.discard)
 
     # --- HTTP: PUT /snapshots/{request_id} (protocol/http.md) -------------------------------
 

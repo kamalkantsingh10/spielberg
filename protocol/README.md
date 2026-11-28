@@ -17,6 +17,8 @@ the same change as every implementation it affects.
 | `messages/record.stop.schema.json` | hub -> node: `{session_id}`; ok if not recording; a different session's (orphan) recording is stopped too |
 | `messages/reply.schema.json` | node -> hub: `{ok: true, applied?}` under the command's `id`; `applied` = the camera.configure values in effect |
 | `messages/snapshot.request.schema.json` | hub -> node: `{request_id, max_width?, quality?}`; reply at once, then `PUT /snapshots/{request_id}` with the JPEG (`http.md`) |
+| `messages/preview.start.schema.json` | hub -> node: `{max_width, fps, ttl_s}`; start or renew the monitor preview: reply at once, then `PUT /preview/{node_id}` a JPEG every 1/fps s until the ttl lapses (`http.md`) |
+| `messages/preview.stop.schema.json` | hub -> node: stop the monitor preview now (ok if none runs) |
 | `messages/settings.changed.schema.json` | node -> hub: `{changes, source: "local", age_ms?}` when settings change on the phone itself (zoom taps) |
 | `messages/part.started.schema.json` | node -> hub: `{session_id, segment_index, part, filename, start_device_ns?, age_ms?}` |
 | `messages/part.ended.schema.json` | node -> hub: `{session_id, segment_index, part, filename, bytes, end_device_ns?, age_ms?}` |
@@ -25,7 +27,7 @@ the same change as every implementation it affects.
 | `messages/file.failed.schema.json` | node -> hub: `{session_id, filename, reason}`: missing on the phone, or the upload gave up |
 | `manifest.schema.json` | `manifest.json` in each session folder: session, devices by `node_id`, state history, segments -> parts (named clips, with `collected`, `sha256`, `collected_wall`), markers, settings_changes |
 | `errors.json` | The AD-10 error object `{code, message, device?}` and the list of codes |
-| `http.md` | HTTP routes for binaries (snapshots, clip uploads) |
+| `http.md` | HTTP routes for binaries (snapshots, preview frames, clip uploads) |
 | `examples/` | Example frames, e.g. the real iPhone 17 Pro `capabilities.report` captured from the phone on 2026-11-28 (schema-tested in `hub/tests/`) |
 
 Schemas are JSON Schema 2020-12 and reference each other by `$id`
@@ -48,6 +50,9 @@ Message file names are `<type>.schema.json`.
 - Schemas are strict (`additionalProperties: false`). Hub and nodes ship together, and any new
   field or type needs a matching hub update: bump the minor version for additive changes, the
   major version for breaking ones.
+- Current version: **1.1** (1.1 added `preview.start` / `preview.stop`). The hub stamps its own
+  frames `1.1` and accepts any `1.x` from nodes; the iOS app still sends `1.0`, which is fine
+  (a node that doesn't know a newer hub command answers it with an `error` or ignores it).
 - JSON fields are snake_case; types are dotted `noun.verb`; times are int64 `*_hub_ns` /
   `*_device_ns`.
 
@@ -97,9 +102,9 @@ before sending it (`configure_camera` tool), and the node checks again.
   queued during an outage like part events, with `age_ms`.
 
 ```json
-{"v":"1.0","type":"camera.configure","id":"c4","zoom":4.0,"zoom_duration_s":3.0}
+{"v":"1.1","type":"camera.configure","id":"c4","zoom":4.0,"zoom_duration_s":3.0}
 {"v":"1.0","type":"reply","id":"c4","ok":true,"applied":{"zoom":4}}
-{"v":"1.0","type":"camera.configure","id":"c5","locks":{"focus":true}}
+{"v":"1.1","type":"camera.configure","id":"c5","locks":{"focus":true}}
 {"v":"1.0","type":"reply","id":"c5","ok":true,"applied":{"locks":{"focus":true}}}
 {"v":"1.0","type":"settings.changed","id":"e3","changes":{"zoom":2},"source":"local"}
 ```
@@ -114,8 +119,28 @@ and never disturbs the recording. The capabilities report may name the frame sou
 `snapshot_source` (`video_data_output` or `photo_output`).
 
 ```json
-{"v":"1.0","type":"snapshot.request","id":"c6","request_id":"3b0c6a52-0d1e-4f7e-9a51-6c2f1d8e4b10","max_width":640,"quality":0.7}
+{"v":"1.1","type":"snapshot.request","id":"c6","request_id":"3b0c6a52-0d1e-4f7e-9a51-6c2f1d8e4b10","max_width":640,"quality":0.7}
 {"v":"1.0","type":"reply","id":"c6","ok":true}
+```
+
+### Monitor preview (`preview.start` / `preview.stop`)
+
+Kamal's monitor page (hub, `127.0.0.1:<monitor_port>`) shows a live low-res preview per camera. It
+flows only while the page is open: while at least one monitor client has polled within the last
+5 s, the hub sends each connected camera `preview.start {max_width: 480, fps: 2, ttl_s: 10}` and
+renews it every 3 s. The node replies `reply {ok: true}` (or `error`), then pushes one JPEG about
+every `1/fps` s with `PUT /preview/{node_id}` (`http.md`) until `ttl_s` after the latest
+`preview.start`. So a closed page or a dead hub stops the previews on the phone by itself. When the
+last client goes away the hub also sends `preview.stop`, and the node stops at once (`reply {ok:
+true}`, also when nothing runs). Frames come from the snapshot latest-frame buffer, are encoded
+off the capture queue, and are dropped (never queued) while the previous upload is in flight; a
+preview never disturbs the recording. The hub keeps only the latest frame per device, in memory.
+
+```json
+{"v":"1.1","type":"preview.start","id":"c8","max_width":480,"fps":2,"ttl_s":10}
+{"v":"1.0","type":"reply","id":"c8","ok":true}
+{"v":"1.1","type":"preview.stop","id":"c9"}
+{"v":"1.0","type":"reply","id":"c9","ok":true}
 ```
 
 `session_id` is the hub's local `YYYYMMDD-HHMMSS`, with `-2`, `-3` ... when that folder already
@@ -137,7 +162,7 @@ after the current chunk) and never deletes its copy. A new session may be create
 one is still collecting; file and part events route to their own session by `session_id`.
 
 ```json
-{"v":"1.0","type":"collect.request","id":"c7","session_id":"20261128-140322","files":[{"filename":"test-shot_iphone17_01.mov"}]}
+{"v":"1.1","type":"collect.request","id":"c7","session_id":"20261128-140322","files":[{"filename":"test-shot_iphone17_01.mov"}]}
 {"v":"1.0","type":"reply","id":"c7","ok":true}
 {"v":"1.0","type":"file.complete","id":"e4","session_id":"20261128-140322","filename":"test-shot_iphone17_01.mov","bytes":61234567,"sha256":"9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"}
 ```
@@ -154,19 +179,19 @@ fields are empty while it is recording; `collected` is `yes` or `no`).
 
 ```json
 {"v":"1.0","type":"hello","id":"1","node_id":"6f1c2a9e-3b7d-4c2e-9a1f-0d5e8b7c4a21","label":"iphone17","app_version":"0.1.0","recording_state":{"recording":false}}
-{"v":"1.0","type":"hello.ack","id":"1","hub_version":"0.1.0","hub_ns":123456789}
+{"v":"1.1","type":"hello.ack","id":"1","hub_version":"0.1.0","hub_ns":123456789}
 {"v":"1.0","type":"capabilities.report","id":"2","model":"iPhone18,1","lenses":[...],"zoom":{"min":0.5,"max":8,"stops":[0.5,1,2,4,8]},"formats":[...],"locks":["focus","exposure","white_balance"],"audio_inputs":[...],"device_clock":"host_time","timestamp_source":"capture_session_clock"}
 ```
 
 ## Example recording
 
 ```json
-{"v":"1.0","type":"camera.configure","id":"c1","width":3840,"height":2160,"fps":30,"codec":"hevc"}
+{"v":"1.1","type":"camera.configure","id":"c1","width":3840,"height":2160,"fps":30,"codec":"hevc"}
 {"v":"1.0","type":"reply","id":"c1","ok":true}
-{"v":"1.0","type":"record.start","id":"c2","session_id":"20261128-140322","segment_index":1,"filename":"test-shot_iphone17_01.mov"}
+{"v":"1.1","type":"record.start","id":"c2","session_id":"20261128-140322","segment_index":1,"filename":"test-shot_iphone17_01.mov"}
 {"v":"1.0","type":"part.started","id":"e1","session_id":"20261128-140322","segment_index":1,"part":1,"filename":"test-shot_iphone17_01.mov","start_device_ns":912345678901}
 {"v":"1.0","type":"reply","id":"c2","ok":true}
-{"v":"1.0","type":"record.stop","id":"c3","session_id":"20261128-140322"}
+{"v":"1.1","type":"record.stop","id":"c3","session_id":"20261128-140322"}
 {"v":"1.0","type":"part.ended","id":"e2","session_id":"20261128-140322","segment_index":1,"part":1,"filename":"test-shot_iphone17_01.mov","end_device_ns":922345678901,"bytes":61234567}
 {"v":"1.0","type":"reply","id":"c3","ok":true}
 ```

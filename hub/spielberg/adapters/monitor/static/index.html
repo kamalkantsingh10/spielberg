@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Spielberg monitor</title>
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<header id="header">
+  <div class="brand">Spielberg</div>
+  <div class="session">
+    <span id="session-state" class="state state-none">no session</span>
+    <span id="session-id" class="mono"></span>
+    <span id="session-elapsed" class="mono big"></span>
+  </div>
+  <ol id="markers" class="markers"></ol>
+  <div class="hubinfo">
+    <span id="disk" class="mono"></span>
+  </div>
+</header>
+<div id="stale" class="stale-banner" hidden></div>
+<main id="grid" class="grid"></main>
+<p id="empty" class="empty" hidden>No camera has connected yet.</p>
+<script src="/app.js"></script>
+</body>
+</html>

@@ -16,7 +16,9 @@ After the handshake it answers camera.configure (format, zoom, locks; reply appl
 record.start and record.stop like a phone (part.started / part.ended, using the exact file name
 the hub sends in record.start). Format changes while recording get INVALID_STATE. A
 snapshot.request is answered with reply {ok}, then a tiny 16x9 JPEG is PUT to
-/snapshots/{request_id} on the hub's node port.
+/snapshots/{request_id} on the hub's node port. A preview.start {max_width, fps, ttl_s} is answered
+with reply {ok}, then the tiny JPEG is PUT to /preview/{node_id} every 1/fps s until ttl_s after
+the latest preview.start (or a preview.stop), one upload at a time.
 
 Each record.start creates a fake clip (random bytes, --clip-bytes) under that exact name. A
 collect.request is answered with reply {ok}, then the files are uploaded one at a time like the
@@ -58,6 +60,19 @@ def put_snapshot(base_url: str, request_id: str, body: bytes = TINY_JPEG,
     """PUT /snapshots/{request_id}; returns the HTTP status, -1 if the request itself failed
     (blocking; run it in a thread)."""
     req = urllib.request.Request(f"{base_url}/snapshots/{request_id}", data=body, method="PUT",
+                                 headers={"Content-Type": content_type})
+    try:
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            return resp.status
+    except urllib.error.HTTPError as exc:
+        return exc.code
+    except (urllib.error.URLError, OSError):
+        return -1
+
+
+def put_preview(base_url: str, node_id: str, body: bytes = TINY_JPEG, content_type: str = "image/jpeg") -> int:
+    """PUT /preview/{node_id}; returns the HTTP status, -1 if the request itself failed (blocking)."""
+    req = urllib.request.Request(f"{base_url}/preview/{node_id}", data=body, method="PUT",
                                  headers={"Content-Type": content_type})
     try:
         with urllib.request.urlopen(req, timeout=5) as resp:
@@ -190,6 +205,16 @@ class FakeCamera:
         self.received: list[dict[str, Any]] = []
         self.snapshots: list[str] = []  # request_ids asked for
         self.upload_statuses: list[int] = []
+        # Monitor preview: pushing until this time.monotonic(); the fps of the latest preview.start.
+        self.preview_until = 0.0
+        self.preview_fps = 2.0
+        self.preview_starts = 0
+        self.preview_stops = 0
+        self.preview_statuses: list[int] = []
+
+    @property
+    def previewing(self) -> bool:
+        return time.monotonic() < self.preview_until
 
     def recording_state(self) -> dict[str, Any]:
         if self.recording is None:
@@ -260,6 +285,15 @@ class FakeCamera:
         if mtype == "collect.request":
             self.collect_requests.append(msg)
             return [_frame("reply", ok=True) | {"id": mid}]
+        if mtype == "preview.start":
+            self.preview_starts += 1
+            self.preview_fps = float(msg["fps"])
+            self.preview_until = time.monotonic() + float(msg["ttl_s"])
+            return [_frame("reply", ok=True) | {"id": mid}]
+        if mtype == "preview.stop":
+            self.preview_stops += 1
+            self.preview_until = 0.0
+            return [_frame("reply", ok=True) | {"id": mid}]
         return []  # unknown frames are ignored, like the phone
 
     def local_zoom(self, zoom: float) -> dict[str, Any]:
@@ -268,9 +302,11 @@ class FakeCamera:
         return _frame("settings.changed", changes={"zoom": zoom}, source="local")
 
 
-async def serve_commands(ws: Any, camera: FakeCamera, http_base: str | None = None) -> None:
+async def serve_commands(ws: Any, camera: FakeCamera, http_base: str | None = None,
+                         node_id: str | None = None) -> None:
     """Answer hub commands until the socket closes. Snapshots are uploaded to http_base
-    (default: http://<the socket's peer>), after the reply, like the phone."""
+    (default: http://<the socket's peer>), after the reply, like the phone. Preview frames go to
+    /preview/{node_id} (needs node_id)."""
     if http_base is None:
         host, port = ws.remote_address[:2]
         http_base = f"http://[{host}]:{port}" if ":" in host else f"http://{host}:{port}"
@@ -321,6 +357,16 @@ async def serve_commands(ws: Any, camera: FakeCamera, http_base: str | None = No
         finally:
             in_flight.discard(key)
 
+    pusher: asyncio.Task[None] | None = None
+
+    async def push_previews() -> None:
+        """One frame every 1/fps s while the lease lasts; never more than one PUT in flight."""
+        assert node_id is not None
+        while camera.previewing:
+            status = await asyncio.to_thread(put_preview, http_base, node_id)
+            camera.preview_statuses.append(status)
+            await asyncio.sleep(1 / camera.preview_fps)
+
     async def upload(request_id: str) -> None:
         status = await asyncio.to_thread(put_snapshot, http_base, request_id)
         camera.upload_statuses.append(status)
@@ -338,6 +384,11 @@ async def serve_commands(ws: Any, camera: FakeCamera, http_base: str | None = No
                 task = asyncio.create_task(upload(msg["request_id"]))
                 uploads.add(task)
                 task.add_done_callback(uploads.discard)
+            if msg.get("type") == "preview.start" and node_id is not None and answers \
+                    and answers[0]["type"] == "reply" and (pusher is None or pusher.done()):
+                pusher = asyncio.create_task(push_previews())
+                uploads.add(pusher)
+                pusher.add_done_callback(uploads.discard)
             if msg.get("type") == "collect.request" and answers and answers[0]["type"] == "reply":
                 for f in msg["files"]:
                     task = asyncio.create_task(collect(msg["session_id"], f["filename"]))
@@ -345,6 +396,9 @@ async def serve_commands(ws: Any, camera: FakeCamera, http_base: str | None = No
                     task.add_done_callback(uploads.discard)
     except ConnectionClosed:
         pass
+    finally:
+        if pusher is not None:  # the phone stops previews when its link drops
+            pusher.cancel()
 
 
 def discover_url(timeout: float = 5.0) -> str:
@@ -398,7 +452,7 @@ async def run(args: argparse.Namespace, url: str) -> int:
                             clip_bytes=args.clip_bytes, chunk_bytes=args.chunk_bytes, bad_hash=args.bad_hash,
                             stop_upload_after=args.stop_upload_after, missing=args.missing)
         try:
-            await serve_commands(ws, camera)
+            await serve_commands(ws, camera, node_id=args.node_id)
         except asyncio.CancelledError:
             pass
     return 0

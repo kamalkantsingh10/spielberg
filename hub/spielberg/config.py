@@ -19,6 +19,9 @@ node_port = 8765
 # MCP (Streamable HTTP) for the agent. Always bound to 127.0.0.1.
 mcp_port = 8766
 
+# Monitor page for you: http://127.0.0.1:8767 (live previews and status). Always 127.0.0.1.
+monitor_port = 8767
+
 # Where sessions go when the agent doesn't pick a folder (keypad start).
 default_session_dir = "~/Videos/spielberg"
 
@@ -91,6 +94,11 @@ class ScreenConfig:
 class HubConfig:
     node_port: int = 8765
     mcp_port: int = 8766
+    monitor_port: int = 8767
+    # Monitor preview leases (core/preview.py): a page counts as open this long after its last
+    # poll; preview.start is renewed this often. Optional keys, mostly for tests.
+    preview_client_window_s: float = 5.0
+    preview_renew_s: float = 3.0
     default_session_dir: Path = Path("~/Videos/spielberg").expanduser()
     command_timeout_s: float = 10.0
     snapshot_timeout_s: float = 5.0
@@ -117,8 +125,10 @@ def load_config(path: Path | None = None) -> HubConfig:
     defaults = HubConfig()
     node_port = _port(data.get("node_port", defaults.node_port), "node_port")
     mcp_port = _port(data.get("mcp_port", defaults.mcp_port), "mcp_port")
-    if node_port == mcp_port and node_port != 0:
-        raise ValueError(f"{path}: node_port and mcp_port must differ")
+    monitor_port = _port(data.get("monitor_port", defaults.monitor_port), "monitor_port")
+    used = [p for p in (node_port, mcp_port, monitor_port) if p != 0]
+    if len(used) != len(set(used)):
+        raise ValueError(f"{path}: node_port, mcp_port and monitor_port must differ")
     session_dir = data.get("default_session_dir", "~/Videos/spielberg")
     if not isinstance(session_dir, str):
         raise ValueError(f"{path}: default_session_dir must be a string")
@@ -130,6 +140,10 @@ def load_config(path: Path | None = None) -> HubConfig:
     return HubConfig(
         node_port=node_port,
         mcp_port=mcp_port,
+        monitor_port=monitor_port,
+        preview_client_window_s=_seconds(data.get("preview_client_window_s", defaults.preview_client_window_s),
+                                         path, "preview_client_window_s"),
+        preview_renew_s=_seconds(data.get("preview_renew_s", defaults.preview_renew_s), path, "preview_renew_s"),
         default_session_dir=Path(session_dir).expanduser(),
         command_timeout_s=timeout,
         snapshot_timeout_s=snapshot_timeout,

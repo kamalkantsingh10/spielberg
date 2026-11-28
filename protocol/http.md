@@ -9,6 +9,7 @@ reserved names, and the hub does not serve them.
 | --- | --- | --- |
 | `GET /node` (WebSocket upgrade) | Control link: JSON text frames, see `messages/` | Defined (Story 1.2) |
 | `PUT /snapshots/{request_id}` | Low-res JPEG answering a `snapshot.request` | Defined (Story 1.6) |
+| `PUT /preview/{node_id}` | Latest monitor preview frame while a `preview.start` lease runs | Defined (Story 1.8) |
 | `PUT /sessions/{session_id}/files/{filename}` | Clip upload, resumable with `Content-Range` | Defined (Story 1.7) |
 | `HEAD /sessions/{session_id}/files/{filename}` | Returns the committed byte count for resume | Defined (Story 1.7) |
 
@@ -43,6 +44,38 @@ Content-Length: 48213
 A rejected upload (404/413/415) is logged by the hub. A 413 or 415 does not use up the
 request_id, so the node may retry within the timeout. The hub keeps only the latest snapshot
 per device, in memory; snapshots are never written into a session folder.
+
+## `PUT /preview/{node_id}`
+
+Preview frames for the monitor page, pushed while a `preview.start` lease runs
+(`messages/preview.start.schema.json`): one JPEG about every `1/fps` s, never more than one
+request in flight (a frame due while the previous upload is still running is dropped).
+
+```
+PUT http://<hub>:<node_port>/preview/6f1c2a9e-3b7d-4c2e-9a1f-0d5e8b7c4a21
+Content-Type: image/jpeg
+Content-Length: 31877
+
+<JPEG bytes>
+```
+
+- `node_id` is the node's own id from its `hello`. The hub accepts a frame only while that node
+  is connected, holds a preview lease (a `preview.start` sent and not refused, stopped or
+  lapsed on the hub's side), and the request comes from the same host as the node's WebSocket.
+  Anything else is `404`.
+- Body: one JPEG (starts with `FF D8 FF`), at most **300 KB** (307 200 bytes), scaled to the
+  lease's `max_width`, in the orientation and zoom the recording sees.
+- The hub keeps only the latest frame per device, with a sequence number, in memory. It is never
+  written to disk, and a frame stays shown (dimmed, with its age) after the device goes offline.
+
+| Status | When |
+| --- | --- |
+| `204 No Content` | Accepted; it is now the device's latest frame |
+| `404 Not Found` | Unknown or not connected `node_id`, no active preview lease for it, or a request from a host other than the node's WebSocket peer |
+| `413 Content Too Large` | Body over 300 KB |
+| `415 Unsupported Media Type` | `Content-Type` is not `image/jpeg`, or the body is not a JPEG |
+
+Rejected uploads are logged by the hub.
 
 ## Clip files
 

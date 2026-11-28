@@ -1,0 +1,18 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://spielberg.local/protocol/messages/preview.start.schema.json",
+  "title": "preview.start (hub -> node)",
+  "description": "Start (or renew) a low-fps JPEG preview for Kamal's monitor page. The node replies reply {ok:true} at once (error if it can't), then pushes one JPEG about every 1/fps s with PUT http://<hub>:<node_port>/preview/{node_id} (see http.md), until ttl_s after the latest preview.start or until preview.stop. Frames come from the same latest-frame buffer as snapshots; a frame is dropped (never queued) while the previous upload is still in flight, and the recording is never disturbed. The hub renews the lease every few seconds while a monitor page is open, so a closed page or a dead hub stops previews on the phone by itself.",
+  "allOf": [{ "$ref": "envelope.schema.json" }],
+  "type": "object",
+  "required": ["v", "type", "id", "max_width", "fps", "ttl_s"],
+  "additionalProperties": false,
+  "properties": {
+    "v": true,
+    "type": { "const": "preview.start" },
+    "id": true,
+    "max_width": { "type": "integer", "minimum": 160, "maximum": 1920, "description": "Frame width in px (aspect ratio kept, never upscaled). The hub sends 480." },
+    "fps": { "type": "number", "exclusiveMinimum": 0, "maximum": 10, "description": "Frames per second to push. The hub sends 2." },
+    "ttl_s": { "type": "number", "minimum": 1, "maximum": 60, "description": "Seconds the lease lasts after this command; the node stops pushing when it lapses. The hub sends 10." }
+  }
+}

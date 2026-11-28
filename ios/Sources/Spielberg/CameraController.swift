@@ -668,11 +668,20 @@ final class CameraController: NSObject, ObservableObject, @unchecked Sendable {
         return snapshotter.unavailableReason()
     }
 
+    /// Why a `preview.start` can't be honoured at all (no video data output), or nil (main queue).
+    /// A missing or stale frame is not a reason: those ticks are just skipped.
+    var previewUnavailableReason: String? {
+        guard permissionMessage == nil, isSessionReady else { return "camera not ready" }
+        return snapshotter.source == .videoDataOutput ? nil : "no video frames for previews"
+    }
+
     /// `snapshot.request`: one JPEG of what the clip sees (same orientation and zoom), at most
     /// `maxWidth` px wide. Never touches the movie output, so a recording continues untouched.
     /// While recording the orientation is the clip's; idle it is what the next clip would get.
     /// Completion on main with the JPEG, or nil and a reason.
-    func captureSnapshot(maxWidth: Int, quality: Double, completion: @escaping (Data?, String?) -> Void) {
+    /// `preview: true` is a monitor preview frame (Story 1.8): video data output only, never a photo.
+    func captureSnapshot(maxWidth: Int, quality: Double, preview: Bool = false,
+                         completion: @escaping (Data?, String?) -> Void) {
         let idleAngle = rotationCoordinator?.videoRotationAngleForHorizonLevelCapture ?? 90
         sessionQueue.async {
             guard self.isConfigured else {
@@ -682,8 +691,13 @@ final class CameraController: NSObject, ObservableObject, @unchecked Sendable {
             if self.movieOutput.isRecording, let connection = self.movieOutput.connection(with: .video) {
                 angle = connection.videoRotationAngle
             }
-            self.snapshotter.capture(maxWidth: maxWidth, quality: quality, rotationAngle: angle,
-                                     completion: completion)
+            if preview {
+                self.snapshotter.capturePreview(maxWidth: maxWidth, quality: quality, rotationAngle: angle,
+                                                completion: completion)
+            } else {
+                self.snapshotter.capture(maxWidth: maxWidth, quality: quality, rotationAngle: angle,
+                                         completion: completion)
+            }
         }
     }
 

@@ -2,9 +2,10 @@
 title: "Story 1.8: Kamal's monitor page shows every camera live"
 type: 'feature'
 created: '2026-11-28'
-status: 'draft'
+status: 'in-review'
 route: 'dispatch'
 review_loop_iteration: 0
+baseline_commit: 'fa7ab075a767a149bdbee88fe11f181c12321132'
 context:
   - '{project-root}/documents/implementation-artifacts/epic-1-context.md'
   - '{project-root}/protocol/README.md'
@@ -74,13 +75,13 @@ context:
 ## Tasks & Acceptance
 
 **Execution:**
-- [ ] `protocol/` -- `preview.start`, `preview.stop`, the `PUT /preview/{node_id}` route in http.md, README.
-- [ ] `hub/spielberg/core/` -- frame store, monitor-client liveness, preview lease decisions (pure).
-- [ ] `hub/spielberg/adapters/monitor/` + `app.py` + config `monitor_port` -- `/`, `/api/monitor`, `/frame/{label}.jpg`.
-- [ ] `hub/spielberg/adapters/nodes/ws.py` -- the preview PUT route; the lease renewal task sending preview.start/stop.
-- [ ] `ios/Sources/Spielberg/` -- the preview loop (ttl, fps, drop-if-busy), reusing the 1.6 frame path.
-- [ ] `hub/tools/fake_node.py` + `hub/tests/` -- every matrix row (lease start/renew/expire, PUT validation, /api/monitor content, 127.0.0.1 bind).
-- [ ] `hub/README.md`, `ios/README.md` -- how to open the monitor.
+- [x] `protocol/` -- `preview.start`, `preview.stop`, the `PUT /preview/{node_id}` route in http.md, README.
+- [x] `hub/spielberg/core/` -- frame store, monitor-client liveness, preview lease decisions (pure).
+- [x] `hub/spielberg/adapters/monitor/` + `app.py` + config `monitor_port` -- `/`, `/api/monitor`, `/frame/{label}.jpg`.
+- [x] `hub/spielberg/adapters/nodes/ws.py` -- the preview PUT route; the lease renewal task sending preview.start/stop.
+- [x] `ios/Sources/Spielberg/` -- the preview loop (ttl, fps, drop-if-busy), reusing the 1.6 frame path.
+- [x] `hub/tools/fake_node.py` + `hub/tests/` -- every matrix row (lease start/renew/expire, PUT validation, /api/monitor content, 127.0.0.1 bind).
+- [x] `hub/README.md`, `ios/README.md` -- how to open the monitor.
 
 **Acceptance Criteria:**
 - Given the hub running and the iPhone connected, when Kamal opens `http://127.0.0.1:8767`, then he sees the iPhone tile with a live preview, its settings, and REC with the clip name and timer while the agent records.
@@ -96,6 +97,27 @@ context:
 ## Spec Change Log
 
 ## Review Triage Log
+
+Pass 1 patches applied; full suite green. Device check batched with 1.6 and 1.7 (Kamal).
+
+Pass 1 (BH = blind hunter, ECH = edge-case hunter, VG = verification gap):
+
+| Finding | Verdict | Route |
+|---|---|---|
+| Frame by label; duplicate labels show the wrong frame (BH, ECH) | medium | Patch (by node_id) |
+| Refused preview.start: leased flag, 3 s retry storm, no reason shown (BH, ECH) | medium | Patch (back-off + reason) |
+| Lease loop crash silent; finally re-raises (BH, ECH) | medium | Patch |
+| Supersede doesn't reset the lease (ECH) | low | Patch |
+| PUT /preview without a lease or from any peer (BH) | low | Patch (lease + peer check, cheap) |
+| Stale page looks live; image error never retried (BH, ECH) | medium | Patch |
+| bytes None overflow (ECH) | low | Patch |
+| Protocol minor not bumped (BH) | low | Patch (1.1) |
+| Docstring and README inaccuracies; alt text; iOS arg codes (BH) | low | Patch |
+| Tests poke private fields (BH) | low | Patch |
+| Port-clash, elapsed-freeze, refusal, Host, PUT-guard tests (VG, BH) | medium | Patch (tests) |
+| Partly collected progress test (VG) | low | Deferred (display only) |
+| Swift preview logic untested (VG) | low | Deferred (no Swift test target; checked on the device) |
+| Streamed 413, preview.stop failure, multi-camera tests (BH) | low | Rejected (keep it light; multi-camera covered when the fleet arrives) |
 
 ## Verification
 

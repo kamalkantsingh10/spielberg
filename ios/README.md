@@ -105,6 +105,17 @@ horizon-level orientation when idle; the zoom is whatever the camera shows. A
 failed capture or upload shows in orange (`snapshot failed: ...`; the hub then
 times out) until the next good upload clears it.
 
+`preview.start {max_width, fps, ttl_s}` (Story 1.8, `PreviewPusher.swift`) feeds
+the hub's monitor page. The app replies at once (`INVALID_STATE` if the camera
+isn't ready or there is no video data output; previews never use the photo
+fallback), then pushes one JPEG (quality 0.6, `max_width` wide) about every
+`1/fps` s with `PUT http://<hub>:<port>/preview/<node_id>`, from the same
+latest-frame buffer and encode path as snapshots. A tick while the previous
+frame is still encoding or uploading is dropped, not queued, and a missing or
+stale frame is just skipped. It stops `ttl_s` after the latest `preview.start`
+(the hub renews it while the page is open), on `preview.stop`, or when the hub
+link drops. Nothing is shown on the phone; open the monitor on the hub machine.
+
 `collect.request` (Story 1.7, `Uploader.swift`) is answered with `reply` at
 once; the files then upload in the background, one at a time, to the same host
 and port: a streaming SHA-256 pass over the file (CryptoKit, 4 MiB blocks),

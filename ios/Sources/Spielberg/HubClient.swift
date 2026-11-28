@@ -15,6 +15,8 @@ import UIKit
 /// A `collect.request` hands the files to the `Uploader` (resumable PUTs to the same host and
 /// port, paused while recording or in the background), which reports `file.complete` /
 /// `file.failed`. Those are sent only while linked (the hub re-requests after a reconnect).
+/// A `preview.start` runs the `PreviewPusher` (monitor previews, `PUT /preview/{node_id}`) until
+/// its ttl lapses, a `preview.stop` arrives, or the link drops.
 ///
 /// Threading: everything runs on the main queue (browser, resolver and
 /// URLSession delegate callbacks are all delivered there).
@@ -81,6 +83,9 @@ final class HubClient: NSObject, ObservableObject {
         return URLSession(configuration: config)
     }()
     private let uploader = Uploader()
+    private let preview = PreviewPusher()
+    /// JPEG quality of monitor preview frames (small and fast; the agent's snapshots use their own).
+    private static let previewQuality = 0.6
     private var recordingObserver: AnyCancellable?
     private var helloID: String?
     private var handshakeDone = false
@@ -113,6 +118,12 @@ final class HubClient: NSObject, ObservableObject {
         uploader.onEvent = { [weak self] body in self?.sendFileEvent(body) }
         uploader.onStatus = { [weak self] text in self?.uploadStatus = text }
         uploader.onActive = { [weak camera] active in camera?.setUploading(active) }
+        preview.capture = { [weak camera] maxWidth, done in
+            guard let camera else { return done(nil) }
+            camera.captureSnapshot(maxWidth: maxWidth, quality: Self.previewQuality, preview: true) { data, _ in
+                done(data)
+            }
+        }
         // Never upload while recording: a record.start pauses after the current chunk.
         recordingObserver = camera.$recordingState.sink { [weak self] state in
             self?.uploader.setPaused(state != .idle, reason: .recording)
@@ -382,7 +393,8 @@ final class HubClient: NSObject, ObservableObject {
         case "hello.ack" where !handshakeDone && frame["id"] as? String == helloID:
             handshakeDone = true
             sendCapabilities(on: task)
-        case "camera.configure", "record.start", "record.stop", "snapshot.request", "collect.request":
+        case "camera.configure", "record.start", "record.stop", "snapshot.request", "collect.request",
+             "preview.start", "preview.stop":
             guard reportSent, let id = frame["id"] as? String else { break }
             runCommand(type, id: id, frame: frame, on: task)
         case "error":
@@ -481,6 +493,21 @@ final class HubClient: NSObject, ObservableObject {
             // Reply first; the upload runs in the background (paused while recording).
             done(nil)
             uploader.enqueue(sessionID: sessionID, filenames: names)
+        case "preview.start":
+            guard let maxWidth = frame["max_width"] as? Int, (160...1920).contains(maxWidth),
+                  let fps = (frame["fps"] as? NSNumber)?.doubleValue, fps > 0, fps <= 10,
+                  let ttl = (frame["ttl_s"] as? NSNumber)?.doubleValue, ttl >= 1, ttl <= 60 else {
+                return done(.invalidState("preview.start needs max_width 160-1920, fps > 0 and ≤ 10, ttl_s 1-60"))
+            }
+            if let reason = camera.previewUnavailableReason { return done(.invalidState(reason)) }
+            guard let base = hubHTTPBase, let nodeID, let url = URL(string: "\(base)/preview/\(nodeID)") else {
+                return done(.invalidState("no hub address"))
+            }
+            done(nil)
+            preview.start(url: url, maxWidth: maxWidth, fps: fps, ttl: ttl)
+        case "preview.stop":
+            preview.stop()
+            done(nil)
         default:
             break
         }
@@ -624,6 +651,7 @@ final class HubClient: NSObject, ObservableObject {
 
     private func closeSocket() {
         uploader.setBase(nil) // uploads wait for the link
+        preview.stop() // the next hub (or this one after a reconnect) starts a new lease
         pingTimer?.invalidate()
         pingTimer = nil
         awaitingPong = false

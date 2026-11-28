@@ -21,7 +21,8 @@ from .events import EventLog
 from .ports import Clock
 
 SUPPORTED_MAJOR = 1
-PROTOCOL_VERSION = f"{SUPPORTED_MAJOR}.0"
+# 1.1 added preview.start / preview.stop. The hub accepts any 1.x from nodes.
+PROTOCOL_VERSION = f"{SUPPORTED_MAJOR}.1"
 
 ENVELOPE_KEYS = frozenset({"v", "type", "id"})
 
@@ -96,6 +97,7 @@ class DeviceRegistry:
         self.hub_version = hub_version
         self._node_event_sink: Callable[[Device, dict[str, Any]], None] | None = None
         self._node_ready_sink: Callable[[Device], None] | None = None
+        self._node_ready_extra: list[Callable[[Device], None]] = []
         self._node_disconnect_sinks: list[Callable[[Device], None]] = []
 
     def set_node_event_sink(self, sink: Callable[[Device, dict[str, Any]], None]) -> None:
@@ -105,6 +107,10 @@ class DeviceRegistry:
     def set_node_ready_sink(self, sink: Callable[[Device], None]) -> None:
         """Called after every completed handshake (hello + capabilities.report)."""
         self._node_ready_sink = sink
+
+    def add_node_ready_sink(self, sink: Callable[[Device], None]) -> None:
+        """Another listener for every completed handshake (after the session core's)."""
+        self._node_ready_extra.append(sink)
 
     def add_node_disconnect_sink(self, sink: Callable[[Device], None]) -> None:
         """Called when a device's live connection closes (not for a superseded socket)."""
@@ -167,6 +173,8 @@ class DeviceRegistry:
         )
         if self._node_ready_sink is not None:
             self._node_ready_sink(device)
+        for sink in self._node_ready_extra:
+            sink(device)
         return device
 
     def _owns(self, token: int, node_id: str) -> bool:

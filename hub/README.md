@@ -5,7 +5,7 @@ and the cameraman agent drives (MCP over Streamable HTTP on `127.0.0.1`). It adv
 itself over mDNS as `_spielberg._tcp`. The wire contract lives in [`../protocol/`](../protocol/).
 
 Layout: `spielberg/core/` is the pure core (registry, event log, session state machine and
-session model in `session.py`, snapshot requests in `snapshots.py`; no I/O), `spielberg/adapters/` holds everything that touches the outside world, `spielberg/app.py`
+session model in `session.py`, snapshot requests in `snapshots.py`, monitor preview frames and leases in `preview.py`; no I/O), `spielberg/adapters/` holds everything that touches the outside world, `spielberg/app.py`
 wires them together.
 
 ## Run it in the foreground
@@ -19,8 +19,10 @@ On first start it writes `~/.config/spielberg/hub.toml` with the defaults:
 
 | Key | Default | Meaning |
 | --- | --- | --- |
-| `node_port` | `8765` | LAN port for phones (`ws://<hub>:8765/node`, `PUT /snapshots/{id}`, `HEAD`/`PUT /sessions/{id}/files/{name}` clip uploads) |
+| `node_port` | `8765` | LAN port for phones (`ws://<hub>:8765/node`, `PUT /snapshots/{id}`, `PUT /preview/{node_id}`, `HEAD`/`PUT /sessions/{id}/files/{name}` clip uploads) |
 | `mcp_port` | `8766` | MCP for the agent: `http://127.0.0.1:8766/mcp` (loopback only, by design) |
+| `monitor_port` | `8767` | Your monitor page: `http://127.0.0.1:8767` (loopback only) |
+| `preview_client_window_s`, `preview_renew_s` | `5`, `3` | Optional (not in the generated file): how long after its last poll the monitor page counts as open, and how often `preview.start` is renewed |
 | `default_session_dir` | `~/Videos/spielberg` | Where keypad-started sessions go (later stories) |
 | `command_timeout_s` | `10` | How long the hub waits for a phone to answer a command before `DEVICE_OFFLINE` |
 | `snapshot_timeout_s` | `5` | How long `get_snapshot` waits for the phone's JPEG upload before `DEVICE_OFFLINE` "snapshot timed out" |
@@ -51,6 +53,37 @@ Point an MCP client at `http://127.0.0.1:8766/mcp`, for example in Claude Code:
 ```sh
 claude mcp add --transport http spielberg http://127.0.0.1:8766/mcp
 ```
+
+## Monitor page
+
+Open `http://127.0.0.1:8767` in a browser on the hub machine (Story 1.8). It is read-only: it
+never starts, stops or configures anything. The header shows the session id, its state (or "no
+session"), the elapsed time, the last 5 markers (time into the session + text) and the free disk
+space where the session folder lives. Each camera that ever connected gets a tile:
+
+- a live preview (about 480 px at 2 fps). The label in its corner says `live` while the phone is
+  previewing and the frame is fresh, `N.N s` (the frame's age) when it isn't previewing,
+  `frame N s old` in amber once the frame is 3 s old or more, `waiting for preview` before the
+  first frame, and `preview unavailable: <reason>` in amber when the phone refused or didn't
+  answer `preview.start` (the hub then asks again after 30 s, then every 60 s, and at once after
+  a reconnect);
+- **● REC** with the clip file and a mm:ss timer while it records, or "idle";
+- format (`3840×2160 · 30 fps · HEVC`), zoom (`2.5×`) and the AF-L / AE-L / AWB-L lock badges;
+- upload progress (files and bytes) while its clips are collecting;
+- health (battery, thermal, free storage) as "—" until Epic 4 reports them;
+- offline cameras are greyed out with their last frame dimmed.
+
+The page polls `GET /api/monitor` (JSON) every 500 ms and loads `GET /frame/{node_id}.jpg?seq=N`
+when a newer frame exists. If a poll fails or takes over 2 s, the tiles dim under a "stale"
+banner and the REC timers freeze (greyed) until the hub answers again. Polling `/api/monitor`
+is what keeps the phones previewing (any client polling it counts as an open page): while some
+client polled within the last 5 s (`preview_client_window_s`), the hub sends each connected phone `preview.start {max_width: 480, fps: 2,
+ttl_s: 10}` and renews it every 3 s (`preview_renew_s`); the phone pushes JPEGs to
+`PUT /preview/{node_id}` on the node port (accepted only under a lease and from the phone's own
+host). After the last poll the hub sends `preview.stop`, and a phone also stops by itself
+when the ttl lapses (page closed, hub gone). Only the latest frame per camera is kept, in memory;
+nothing is written to disk. The listener is bound to `127.0.0.1` and refuses other `Host` names.
+With the fake node (`tools/fake_node.py`) the tile shows its tiny grey 16×9 frame.
 
 ## MCP tools
 
@@ -134,6 +167,8 @@ uv run python tools/snapshot_demo.py --device fake17 --out /tmp/snaps
 The fake node answers commands like a phone: `--refuse record.start` makes it reply with an
 error, `--silent record.start` makes it never answer (the hub times out). It answers
 `snapshot.request` with a tiny 16x9 JPEG; `--silent snapshot.upload` replies but never uploads.
+A `preview.start` makes it push that JPEG to `PUT /preview/{node_id}` at the requested fps until
+the ttl lapses or a `preview.stop` arrives.
 Each `record.start` creates a fake clip of random bytes (`--clip-bytes`), and a `collect.request`
 uploads it like the phone (HEAD, `--chunk-bytes` PUTs, `file.complete`, pausing while recording);
 `--bad-hash N` reports a wrong sha256 for the first N uploads, `--stop-upload-after CHUNKS`

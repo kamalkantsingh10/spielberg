@@ -137,7 +137,7 @@ async def scenario(hub: Hub) -> None:
 
 def test_io_matrix(tmp_path: Path):
     cfg_path = tmp_path / "hub.toml"
-    cfg_path.write_text(f"node_port = {free_port()}\nmcp_port = {free_port()}\n")
+    cfg_path.write_text(f"node_port = {free_port()}\nmcp_port = {free_port()}\nmonitor_port = {free_port()}\n")
     hub = Hub(load_config(cfg_path), advertise=False)
 
     async def main():
@@ -163,7 +163,7 @@ def test_port_in_use_exits_nonzero(tmp_path: Path):
         busy.bind(("0.0.0.0", 0))
         busy.listen()
         cfg_path = tmp_path / "hub.toml"
-        cfg_path.write_text(f"node_port = {busy.getsockname()[1]}\nmcp_port = {free_port()}\n")
+        cfg_path.write_text(f"node_port = {busy.getsockname()[1]}\nmcp_port = {free_port()}\nmonitor_port = {free_port()}\n")
         hub = Hub(load_config(cfg_path), advertise=False)
 
         async def main():
@@ -178,5 +178,21 @@ def test_default_config_is_created(tmp_path: Path):
     path = tmp_path / "spielberg" / "hub.toml"
     cfg = load_config(path)
     assert path.exists()
-    assert (cfg.node_port, cfg.mcp_port) == (8765, 8766)
+    assert (cfg.node_port, cfg.mcp_port, cfg.monitor_port) == (8765, 8766, 8767)
     assert cfg.default_session_dir == Path("~/Videos/spielberg").expanduser()
+
+
+def test_config_port_clashes(tmp_path: Path):
+    import pytest
+
+    path = tmp_path / "hub.toml"
+    for clash in ("node_port = 9000\nmonitor_port = 9000\n", "mcp_port = 9001\nmonitor_port = 9001\n"):
+        path.write_text(clash)
+        with pytest.raises(ValueError, match="must differ"):
+            load_config(path)
+    path.write_text("node_port = 0\nmcp_port = 9002\nmonitor_port = 0\n")  # 0 = any free port: allowed twice
+    cfg = load_config(path)
+    assert (cfg.node_port, cfg.monitor_port) == (0, 0)
+    path.write_text("preview_client_window_s = 1.5\npreview_renew_s = 0.5\n")
+    cfg = load_config(path)
+    assert (cfg.preview_client_window_s, cfg.preview_renew_s) == (1.5, 0.5)

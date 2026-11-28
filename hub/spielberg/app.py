@@ -1,4 +1,5 @@
-"""Composition root: wires the core to its adapters and runs both listeners in one loop (AD-3)."""
+"""Composition root: wires the core to its adapters and runs the three listeners (node port, MCP,
+monitor page) plus the preview lease loop in one asyncio loop (AD-3)."""
 
 from __future__ import annotations
 
@@ -16,12 +17,14 @@ from . import __version__
 from .adapters.clock import MonotonicClock
 from .adapters.discovery import Advertiser
 from .adapters.mcp.server import MCP_HOST, build_mcp, build_mcp_app
+from .adapters.monitor.server import MONITOR_HOST, Monitor, build_monitor_app
 from .adapters.nodes.ws import NodeEndpoint
 from .adapters.protocol_schemas import ProtocolSchemas
 from .adapters.scheduler import AsyncioScheduler
 from .adapters.storage.manifest import FileStorage
 from .config import HubConfig
 from .core.events import Event, EventLog
+from .core.preview import FrameStore, PreviewLeases
 from .core.registry import DeviceRegistry
 from .core.session import SessionService
 from .core.snapshots import SnapshotService
@@ -33,7 +36,7 @@ NODE_HOST = "0.0.0.0"
 
 
 class _Server(uvicorn.Server):
-    """uvicorn server that leaves signal handling to the Hub (two servers share one loop)."""
+    """uvicorn server that leaves signal handling to the Hub (the servers share one loop)."""
 
     @contextlib.contextmanager
     def capture_signals(self) -> Iterator[None]:
@@ -47,6 +50,12 @@ async def _serve(server: uvicorn.Server) -> None:
         await server.serve()
     except SystemExit as exc:
         raise RuntimeError(f"listener exited during startup (code {exc.code})") from None
+
+
+def _log_crash(task: asyncio.Task[None]) -> None:
+    """A background task (the preview lease loop) ended by an exception: never silently."""
+    if not task.cancelled() and task.exception() is not None:
+        log.error("background task crashed", extra={"task": task.get_name()}, exc_info=task.exception())
 
 
 def _log_event(event: Event) -> None:
@@ -77,26 +86,46 @@ class Hub:
         self.nodes.snapshots = self.snapshots
         self.nodes.sessions = self.sessions
         self.nodes.storage = self.storage
+        self.frames = FrameStore()
+        self.leases = PreviewLeases(client_window_s=self.config.preview_client_window_s,
+                                    renew_s=self.config.preview_renew_s)
+        self.registry.add_node_disconnect_sink(lambda d: self.leases.forget(d.node_id))
+        # Every new handshake (also one superseding a live socket) starts with a fresh lease.
+        self.registry.add_node_ready_sink(lambda d: self.leases.reset(d.node_id))
+        self.nodes.frames = self.frames
+        self.nodes.clock = self.clock
         self.node_app = Starlette(routes=self.nodes.routes())
         self.mcp = build_mcp(self.registry, self.events, self.sessions, self.snapshots)
         self.mcp_app = build_mcp_app(self.mcp)
+        self.monitor = Monitor(
+            self.registry, self.sessions, self.frames, self.leases, self.clock, self.storage,
+            default_folder=str(self.config.default_session_dir), on_poll=self.nodes.wake_previews,
+        )
+        self.monitor_app = build_monitor_app(self.monitor)
         common = dict(log_config=None, lifespan="auto", ws="websockets-sansio", timeout_graceful_shutdown=3)
         self.node_server = _Server(
             uvicorn.Config(self.node_app, host=NODE_HOST, port=self.config.node_port, **common)
         )
         self.mcp_server = _Server(uvicorn.Config(self.mcp_app, host=MCP_HOST, port=self.config.mcp_port, **common))
+        self.monitor_server = _Server(
+            uvicorn.Config(self.monitor_app, host=MONITOR_HOST, port=self.config.monitor_port, **common)
+        )
         self.advertiser = Advertiser(self.config.node_port) if self.advertise else None
 
     @property
     def started(self) -> bool:
-        return self.node_server.started and self.mcp_server.started
+        return all(s.started for s in self._servers)
+
+    @property
+    def _servers(self) -> tuple[uvicorn.Server, ...]:
+        return (self.node_server, self.mcp_server, self.monitor_server)
 
     def bound_port(self, server: uvicorn.Server) -> int:
         return server.servers[0].sockets[0].getsockname()[1]
 
     def request_stop(self) -> None:
-        self.node_server.should_exit = True
-        self.mcp_server.should_exit = True
+        for server in self._servers:
+            server.should_exit = True
 
     async def serve(self, install_signals: bool = True) -> None:
         loop = asyncio.get_running_loop()
@@ -110,13 +139,16 @@ class Hub:
                 "config": str(self.config.path),
                 "node_port": self.config.node_port,
                 "mcp": f"http://{MCP_HOST}:{self.config.mcp_port}/mcp",
+                "monitor": f"http://{MONITOR_HOST}:{self.config.monitor_port}",
                 "protocol_dir": str(self.schemas.dir),
             },
         )
         tasks = [
             asyncio.create_task(_serve(self.node_server), name="node-server"),
             asyncio.create_task(_serve(self.mcp_server), name="mcp-server"),
+            asyncio.create_task(_serve(self.monitor_server), name="monitor-server"),
         ]
+        previews: asyncio.Task[None] | None = None
         try:
             while not self.started:
                 done = [t for t in tasks if t.done()]
@@ -124,6 +156,10 @@ class Hub:
                     self.request_stop()
                     break
                 await asyncio.sleep(0.05)
+            if self.started:
+                previews = asyncio.create_task(self.nodes.run_preview_leases(self.leases, self.clock),
+                                               name="preview-leases")
+                previews.add_done_callback(_log_crash)
             if self.started and self.advertiser is not None:
                 try:
                     await self.advertiser.start()
@@ -132,6 +168,9 @@ class Hub:
             results = await asyncio.gather(*tasks, return_exceptions=True)
         finally:
             self.request_stop()
+            if previews is not None:
+                previews.cancel()
+                await asyncio.gather(previews, return_exceptions=True)
             if self.advertiser is not None:
                 with contextlib.suppress(Exception):
                     await self.advertiser.stop()
@@ -142,6 +181,6 @@ class Hub:
         for t, r in zip(tasks, results):
             if isinstance(r, BaseException):
                 log.error("listener failed", extra={"listener": t.get_name(), "error": repr(r)})
-        if failures or not (self.node_server.started and self.mcp_server.started):
+        if failures or not self.started:
             raise SystemExit(1)
         log.info("hub stopped")

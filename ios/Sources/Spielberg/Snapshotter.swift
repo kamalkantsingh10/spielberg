@@ -7,7 +7,7 @@ import ImageIO
 /// Preferred source: an `AVCaptureVideoDataOutput` running next to the movie output. Its
 /// delegate only keeps a reference to the latest pixel buffer (no copy, no conversion); the
 /// rotate + scale + JPEG encode happens only when a snapshot is asked for. The same latest-frame
-/// buffer can feed a continuous preview later (Story 1.8).
+/// buffer feeds the monitor preview (Story 1.8, `capturePreview`): video data output only.
 ///
 /// Fallback when the session can't add a video data output next to the movie output: an
 /// `AVCapturePhotoOutput` capture at the smallest size and `.speed` prioritization, re-encoded.
@@ -124,6 +124,17 @@ final class Snapshotter: NSObject, @unchecked Sendable {
         case nil:
             done(nil, "no snapshot source")
         }
+    }
+
+    /// A monitor preview frame (Story 1.8): like `capture`, but only from the video data output's
+    /// latest frame, never a photo capture (that would be too heavy at preview rates). Session
+    /// queue; completion on main.
+    func capturePreview(maxWidth: Int, quality: Double, rotationAngle: CGFloat,
+                        completion: @escaping (Data?, String?) -> Void) {
+        guard source == .videoDataOutput else {
+            return DispatchQueue.main.async { completion(nil, "no video frames for previews") }
+        }
+        capture(maxWidth: maxWidth, quality: quality, rotationAngle: rotationAngle, completion: completion)
     }
 
     private func capturePhoto(maxWidth: Int, quality: Double, rotationAngle: CGFloat,
