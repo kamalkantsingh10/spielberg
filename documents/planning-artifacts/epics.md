@@ -116,7 +116,32 @@ None. There is no UX document, and the only UI is the phone apps' minimal record
 The agent discovers the iPhone 17, checks framing with a snapshot, sets lens and zoom (including mid-recording), starts and stops recording and adds markers. The files land in the session folder with a manifest. This epic builds `protocol/`, the hub core and MCP tools, and the iOS app; the first story is the xtool camera check.
 **FRs covered:** FR1, FR4, FR5, FR6, FR7, FR8, FR9, FR14, FR15 (basic)
 
-### Epic 2: Hands-free from the keypad, plus screen recording
+#### Story 1.8: Kamal's monitor page shows every camera live
+
+**Covers:** new (Kamal, 2026-11-28). This is separate from the agent's snapshot in Story 1.6.
+
+As Kamal,
+I want one screen on the hub showing every camera's live low-res picture, its settings and what it is recording,
+So that I can see at a glance what the shoot looks like without touching the phones.
+
+**Acceptance Criteria:**
+
+**Given** the hub is running and phones are connected
+**When** I open the monitor page in a browser on the hub machine (local-only, e.g. `http://127.0.0.1:8767`)
+**Then** each camera has a tile with:
+- a live preview of about 480 px wide at about 2 fps, shown whether or not it is recording
+- its label and whether it is connected
+- recording status, with the current clip name and timer
+- its settings: resolution, fps, codec, lens and zoom, and locks
+- phone health once Epic 4 reports it: battery, thermal state and free storage
+
+**And** the page header shows the session id, the state, the elapsed time and the latest markers.
+
+**And** preview frames travel as small JPEGs over the existing link. Full-quality video stays on the phone, and the preview never interrupts or degrades a recording.
+
+**And** the preview runs only while the monitor page is open, so the phones stay cool when nobody is watching.
+
+## Epic 2: Hands-free from the keypad, plus screen recording
 The user starts, pauses/resumes and ends the shoot from the keypad. A pause holds against the agent, and the agent is told about every press. The screen-recording button records the monitor with no dialog. A whole session can run from the keypad alone.
 **FRs covered:** FR10, FR11, FR12, FR13
 

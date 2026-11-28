@@ -43,6 +43,7 @@ development_status:
   1-5-the-agent-changes-lens-zoom-and-locks-even-mid-recording: backlog
   1-6-the-agent-checks-framing-with-a-snapshot: backlog
   1-7-the-session-ends-as-one-folder-with-clips-and-a-manifest: backlog
+  1-8-kamals-monitor-page-shows-every-camera-live: backlog
   epic-1-retrospective: optional
 
   epic-2: backlog
