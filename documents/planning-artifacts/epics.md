@@ -133,6 +133,11 @@ All four phones take part in one shoot, and the agent picks which ones record. T
 **FRs covered:** FR2, FR3, FR14 (hardened), FR15 (segments and parts)
 
 ### Epic 5: Every angle lines up within one frame
+
+> **Changed by Kamal, 2026-11-28:** there is no clock sync. Stories 5.1–5.3 are **dropped**.
+> - **Why:** the agent films short, named shots, and an editor cuts the session to about 3 minutes. Timing is the hub's clock only: the hub time when each phone reports start and stop, plus wall-clock time.
+> - **Exact alignment:** when it's needed, use the editing software's audio-waveform sync.
+> - **Story 5.4** (full-length rehearsal) stays as the final check.
 Phones sync their clocks against the hub at session start and periodically. The manifest gets frame-accurate times, and the screen track uses the same clock. Verified by filming a millisecond clock with all phones.
 **FRs covered:** FR15 (offsets), FR16
 

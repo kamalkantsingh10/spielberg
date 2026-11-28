@@ -45,7 +45,7 @@ This is a personal pain and a personal vision. Kamal films his own builds by han
 - **CAP-8: Collect**
   - **intent:** At the end of a session, the full-quality files from every phone and the screen land in the session folder, together with a `manifest.json` that lists devices, settings, ordered segments, start times, clock offsets and markers.
   - **success:** Each session ends as one folder holding every clip and a manifest, with no manual file hunting.
-- **CAP-9: Sync**
+- **CAP-9: Sync** *(simplified 2026-11-28 by Kamal: hub-time start/stop only, no phone clock sync; alignment via the editor's audio sync)*
   - **intent:** The editors can line up all angles, the screen included, from the manifest timestamps and the scratch audio.
   - **success:** Across a 3–4 hour session, every angle lines up in the edit within one frame (about 33 ms at 30 fps) at any point.
 

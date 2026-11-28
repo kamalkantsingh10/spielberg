@@ -68,8 +68,8 @@ development_status:
   epic-4-retrospective: optional
 
   epic-5: backlog
-  5-1-phones-keep-their-clocks-synced-to-the-hub: backlog
-  5-2-the-manifest-carries-frame-accurate-hub-times: backlog
-  5-3-prove-alignment-with-a-filmed-millisecond-clock: backlog
+  # 5-1-phones-keep-their-clocks-synced-to-the-hub: dropped (Kamal 2026-11-28: no clock sync)
+  # 5-2-the-manifest-carries-frame-accurate-hub-times: dropped (Kamal 2026-11-28: no clock sync)
+  # 5-3-prove-alignment-with-a-filmed-millisecond-clock: dropped (Kamal 2026-11-28: no clock sync)
   5-4-full-length-rehearsal-i-build-spielberg-films: backlog
   epic-5-retrospective: optional

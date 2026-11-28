@@ -61,6 +61,10 @@ context:
 - **Hub manifest:** each part records its filename, `start_device_ns`, `end_device_ns`, `bytes`, and the `hub_ns` at which each event arrived. The device-to-hub clock conversion is Epic 5; keep the raw values.
 - **Events (AD-11):** every state change, live-set change, command result, part event and marker goes into the event log.
 - **iOS UI:** remove the Record button. The screen shows the preview, the hub status, the recording status (`● REC s001 p01 mm:ss`, or idle) and the zoom stops (pinch and zoom buttons stay).
+- **Timing and names (Kamal, 2026-11-28, supersedes the device-ns and AD-8 naming above):**
+  - **Timing:** there is no clock sync. Part times are the hub_ns and wall clock when `part.started` and `part.ended` arrive; device ns is optional and stored raw.
+  - **Shot names:** `start_recording(devices, name, duration_s?)` takes a required shot `name`. The hub sanitises it and assigns `<name>_<label>_<NN>.mov`, sent in `record.start`. `take` is replaced by `name`.
+  - **`clips.csv`:** written atomically next to `manifest.json`.
 - **AD-13:** a node that loses the link keeps recording. A hub command never stops a recording that it didn't ask to stop.
 
 **Never:**
@@ -104,7 +108,7 @@ context:
 - [ ] `hub/README.md`, `ios/README.md` -- the session tools and the new screen.
 
 **Acceptance Criteria:**
-- Given the iPhone connected to the running hub, when `session_demo.py --folder ~/Videos/spielberg` runs, then the phone records for about 10 s (the status shows REC), and the manifest lists segment 1, part `iphone17_s001_p01.mov` with `end_device_ns > start_device_ns`, and the marker.
+- Given the iPhone connected to the running hub, when `session_demo.py --folder ~/Videos/spielberg` runs, then the phone records for about 10 s (the status shows REC), and the manifest and `clips.csv` list `test-shot_iphone17_01.mov` with end > start hub times, and the marker.
 - Given the iOS app, then no Record button exists, and the status line reflects hub-driven recording.
 
 ## Implementation Notes

@@ -118,6 +118,11 @@ Adapters depend on core; core depends on nothing but `ports.py`. Nodes depend on
 
 ### AD-7 — One session timebase: hub monotonic nanoseconds
 
+> **Amended 2026-11-28 (Kamal):**
+> - **No phone clock sync.** A clip's times are the hub `hub_ns` (and wall clock) at which the node's `part.started` and `part.ended` arrive.
+> - **Device timestamps:** device ns may still be sent, but they are optional and stored raw, never converted.
+> - **What this replaces:** the device-clock, sampling and conversion rules below no longer apply.
+
 - **Binds:** CAP-9, CAP-5 (markers), CAP-8
 - **Prevents:** iOS and Android stamping in different clocks or at different moments and missing the 33 ms budget while both "comply".
 - **Rule:**
@@ -129,6 +134,11 @@ Adapters depend on core; core depends on nothing but `ports.py`. Nodes depend on
   - **Screen:** the screen pipeline runs on a monotonic GStreamer clock, and the adapter records each part's base time.
 
 ### AD-8 — Segments are session-wide and hub-numbered; parts are node-split
+
+> **Amended 2026-11-28 (Kamal):**
+> - **Clip names:** the agent names every shot (`start_recording(devices, name, duration_s?)`). The hub assigns the session-unique file name `<name>_<label>_<NN>.mov`, and a node split appends `_p2`.
+> - **Segment index:** still kept in the manifest, but no longer used in file names.
+> - **`clips.csv`:** written next to `manifest.json` for the editor.
 
 - **Binds:** CAP-5, CAP-6, CAP-8; NFR10
 - **Prevents:** pause/resume, file caps, reconfiguration and the screen recorder each inventing their own splitting and naming.

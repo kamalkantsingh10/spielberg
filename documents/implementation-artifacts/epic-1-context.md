@@ -60,3 +60,10 @@ Give the cameraman agent working hands and eyes on one phone, end to end. The ag
 - 1.3 builds on 1.1 and 1.2. Stories 1.4 to 1.7 need the connected iPhone from 1.3.
 - 1.6 fills in the snapshot route in `protocol/http.md`, and 1.7 adds the file-upload contract.
 - Later epics build on this core: Epic 2 (keypad `user_hold`, screen pseudo-device), Epic 3 (Android reuses `protocol/`; the iPhone 11 reuses this app), Epic 4 (health, link-loss survival, resumable uploads) and Epic 5 (clock offsets). Keep the state machine and manifest model open to these additions.
+
+## Decision update (2026-11-28, Kamal)
+
+- **No clock sync:** clip times are hub time when each phone reports start and stop.
+- **Shot names:** the agent picks each shot's name; files are named `<name>_<label>_<NN>.mov`, plus a `clips.csv` for the editor.
+- **Short shots:** `start_recording(..., duration_s)` auto-stops.
+- **Epic 5:** Stories 5.1–5.3 are dropped.
