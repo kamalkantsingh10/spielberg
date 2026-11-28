@@ -105,6 +105,27 @@ horizon-level orientation when idle; the zoom is whatever the camera shows. A
 failed capture or upload shows in orange (`snapshot failed: ...`; the hub then
 times out) until the next good upload clears it.
 
+`collect.request` (Story 1.7, `Uploader.swift`) is answered with `reply` at
+once; the files then upload in the background, one at a time, to the same host
+and port: a streaming SHA-256 pass over the file (CryptoKit, 4 MiB blocks),
+`HEAD /sessions/<session_id>/files/<filename>` for the hub's committed bytes,
+then 8 MiB `PUT` chunks with `Content-Range` from there (a `409` re-HEADs and
+continues, counted as a failure with backoff), and `file.complete {bytes,
+sha256}` after the last one. If the hub already has every byte and the file is
+unchanged (size + mtime), the cached digest is sent without re-hashing; a file
+that changes while hashing (still being written) starts over. While the link is
+down the uploader waits for it without counting failures. A file missing on the
+phone, a `404`, or 8 failures in a row give `file.failed`. Only a hub-style
+`session_id` (`YYYYMMDD-HHMMSS(-N)`) is accepted, so a request can't reach
+outside `Documents/`. Uploads
+never run while the camera records: a `record.start` pauses them after the
+current chunk (or hash block) and they resume when the clip stops; entering the
+background pauses them too, until the app is active again. The screen stays awake while uploading, and the
+status line shows `⬆ 2/3 files 45%` (file 2 of 3, 45 % of it on the hub; `·
+hashing`, `· paused`). File events are sent only while linked; after a
+reconnect the hub asks again and the upload resumes from the committed bytes.
+The app never deletes a clip.
+
 A rejection from the hub (an `error` frame) or a link failure shows in orange
 under the state, for example `UNSUPPORTED: ...`; a Keychain problem with the
 `node_id` shows in red (`identity not saved: <status>`). A dropped link never
@@ -132,6 +153,10 @@ change it. Input is trimmed and lower-cased, then must match
 characters), otherwise it is rejected with a message. A new label reconnects to the hub right away.
 
 ## Getting clips off the phone
+
+After `end_session` the hub collects every clip over Wi-Fi into the session
+folder (above), verified by size and SHA-256; keep the app open until the status
+line clears. The copies on the phone stay. By hand:
 
 Clips are saved as `Documents/<session_id>/<name>_<label>_<NN>.mov`, with the
 name the hub chose. In the Files app, open **On My iPhone → Spielberg →
@@ -219,3 +244,17 @@ Still to check by hand on the phone (Story 1.6):
       each arrives within about 1 s.
 - [ ] The demo reports one continuous clip, and the clip plays with no gap or
       stutter around the snapshot times (still 4K/30 HEVC in `ffprobe`).
+
+Still to check by hand on the phone (Story 1.7):
+
+- [ ] With the hub restarted and the app reinstalled,
+      `tools/session_demo.py --name collect-test` ends `done`: the session
+      folder holds `manifest.json`, `clips.csv` and
+      `collect-test_iphone17_01.mov`, the sha256 matches the manifest, and
+      `ffprobe` shows hevc 3840x2160.
+- [ ] The phone shows `⬆ 1/1 files …%` while uploading, and the clip is still
+      in the Files app afterwards.
+- [ ] Starting a new recording while an upload runs pauses it (`· paused`); it
+      finishes after the stop.
+- [ ] Turning Wi-Fi off for ~20 s mid-upload and back on resumes from the
+      hub's committed bytes (HEAD), not from 0.

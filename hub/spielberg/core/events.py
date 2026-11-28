@@ -29,6 +29,14 @@ RECORD_STRAY_STOP = "record.stray_stop"
 MANIFEST_WRITE_FAILED = "manifest.write_failed"
 SNAPSHOT_TAKEN = "snapshot.taken"
 SNAPSHOT_FAILED = "snapshot.failed"
+COLLECT_REQUESTED = "collect.requested"
+FILE_COLLECTED = "file.collected"
+FILE_VERIFY_FAILED = "file.verify_failed"
+FILE_FAILED = "file.failed"
+FILE_UNMATCHED = "file.unmatched"
+FILE_SIZE_MISMATCH = "file.size_mismatch"
+COLLECT_RETRY = "collect.retry"
+PART_AFTER_COLLECTED = "part.after_collected"
 
 
 @dataclass(frozen=True)

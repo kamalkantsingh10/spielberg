@@ -69,11 +69,14 @@ class Hub:
             self.clock, self.clock, self.events, self.registry, link=self.nodes, storage=self.storage,
             scheduler=AsyncioScheduler(),
             default_folder=str(self.config.default_session_dir),
+            auto_collect=self.config.auto_collect,
         )
         self.snapshots = SnapshotService(
             self.clock, self.events, self.registry, link=self.nodes, timeout_s=self.config.snapshot_timeout_s
         )
         self.nodes.snapshots = self.snapshots
+        self.nodes.sessions = self.sessions
+        self.nodes.storage = self.storage
         self.node_app = Starlette(routes=self.nodes.routes())
         self.mcp = build_mcp(self.registry, self.events, self.sessions, self.snapshots)
         self.mcp_app = build_mcp_app(self.mcp)

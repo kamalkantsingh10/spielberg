@@ -2,9 +2,10 @@
 title: 'Story 1.7: The session ends as one folder with clips and a manifest'
 type: 'feature'
 created: '2026-11-28'
-status: 'draft'
+status: 'in-review'
 route: 'dispatch'
 review_loop_iteration: 0
+baseline_commit: '73d96cf901f5d53c75f28fab0fc878456bf3b120'
 context:
   - '{project-root}/documents/implementation-artifacts/epic-1-context.md'
   - '{project-root}/protocol/README.md'
@@ -86,13 +87,13 @@ context:
 ## Tasks & Acceptance
 
 **Execution:**
-- [ ] `protocol/` -- `collect.request`, `file.complete`, `file.failed`, manifest part fields `collected/sha256/collected_wall`, `http.md` routes, README.
-- [ ] `hub/spielberg/core/` -- multi-session map, collecting/done, part collection state, pending-on-reconnect, `collect_files`, clips.csv column.
-- [ ] `hub/spielberg/adapters/` -- HEAD and PUT routes, the `.part` writer and verifier, MCP `collect_files`, config `auto_collect`.
-- [ ] `hub/tools/fake_node.py` + `hub/tests/` -- every matrix row (unit and integration with real HTTP uploads).
-- [ ] `ios/Sources/Spielberg/Uploader.swift` + wiring -- chunked resumable upload, sha256, pause while recording, status line.
-- [ ] `hub/tools/session_demo.py` -- after end, wait for `done` (or a timeout) and print the folder listing plus `ffprobe` of each clip if available.
-- [ ] `hub/README.md`, `ios/README.md`.
+- [x] `protocol/` -- `collect.request`, `file.complete`, `file.failed`, manifest part fields `collected/sha256/collected_wall`, `http.md` routes, README.
+- [x] `hub/spielberg/core/` -- multi-session map, collecting/done, part collection state, pending-on-reconnect, `collect_files`, clips.csv column.
+- [x] `hub/spielberg/adapters/` -- HEAD and PUT routes, the `.part` writer and verifier, MCP `collect_files`, config `auto_collect`.
+- [x] `hub/tools/fake_node.py` + `hub/tests/` -- every matrix row (unit and integration with real HTTP uploads).
+- [x] `ios/Sources/Spielberg/Uploader.swift` + wiring -- chunked resumable upload, sha256, pause while recording, status line.
+- [x] `hub/tools/session_demo.py` -- after end, wait for `done` (or a timeout) and print the folder listing plus `ffprobe` of each clip if available.
+- [x] `hub/README.md`, `ios/README.md`.
 
 **Acceptance Criteria:**
 - Given the iPhone connected, when `session_demo.py --name collect-test` runs, then the session folder ends `done` with the clip file present, its sha256 matching the manifest, and `ffprobe` showing HEVC 3840×2160.
@@ -108,6 +109,34 @@ context:
 ## Spec Change Log
 
 ## Review Triage Log
+
+Pass 1 patches applied; full suite green. Device check batched with 1.6 and 1.8 (Kamal).
+
+Pass 1 (BH = blind hunter, ECH = edge-case hunter, VG = verification gap):
+
+| Finding | Verdict | Route |
+|---|---|---|
+| finish_file re-hash blocks the event loop (BH, ECH) | high | Patch (to_thread) |
+| No auto retry after verify_failed or file.failed (BH) | medium | Patch (3 backoff tries) |
+| Late part in a done session is never collected; overwrite of collected bytes (BH, ECH, VG) | medium | Patch |
+| Size not checked against part.ended; Content-Range total drift (BH) | medium | Patch (warn + 409) |
+| session_id collision across folders (ECH) | medium | Patch |
+| iOS drain race strands a job (ECH) | medium | Patch |
+| iOS stat before pause → truncated clip (ECH) | medium | Patch |
+| iOS re-hash on every re-request (BH) | medium | Patch (HEAD first + digest cache) |
+| iOS 409 spin (BH, ECH) | medium | Patch |
+| iOS no base URL counted as failure (ECH) | low | Patch |
+| iOS session_id `..` path escape (BH) | medium | Patch |
+| willResignActive token and over-pausing (BH) | low | Patch |
+| ws.py ClientDisconnect/OSError → 500 (ECH) | low | Patch |
+| manifest cleanup masks the error (ECH) | low | Patch |
+| Memory growth: locks and hashers (BH) | low | Patch (prune); keeping the sessions map is fine (small) |
+| Cancel-from-armed state depends on auto_collect (BH) | low | Patch |
+| OPEN_STATES change untested (VG) | medium | Patch (test) |
+| session_demo exit code and lookup (BH, ECH) | low | Patch |
+| Upload not bound to the owning device (BH) | low | Rejected (trusted LAN, spine Deferred; same stance as 1.6) |
+| Orphan .part after a hub restart (BH) | low | Deferred (already logged with session recovery, Epic 4) |
+| 413 chunk test; concurrent PUT test; fake defaults (VG, BH) | low | Rejected (keep it light) |
 
 ## Verification
 

@@ -1,5 +1,7 @@
 """Node link: Starlette WebSocket at /node. Decodes and validates frames, feeds the core, and
-implements the NodeLink port: hub -> node commands with replies correlated by id (AD-4)."""
+implements the NodeLink port: hub -> node commands with replies correlated by id (AD-4).
+Also serves the HTTP binary routes on the same port: snapshot uploads and resumable clip
+uploads (protocol/http.md)."""
 
 from __future__ import annotations
 
@@ -7,11 +9,12 @@ import asyncio
 import contextlib
 import json
 import logging
+import re
 import uuid
 from dataclasses import dataclass, field
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from starlette.requests import Request
+from starlette.requests import ClientDisconnect, Request
 from starlette.responses import Response
 from starlette.routing import Route, WebSocketRoute
 from starlette.websockets import WebSocket, WebSocketDisconnect
@@ -20,6 +23,10 @@ from ...core.errors import DEVICE_OFFLINE, UNSUPPORTED, HubError
 from ...core.registry import PROTOCOL_VERSION, REPLY_TYPES, DeviceRegistry, NodeConnection, Phase, check_major
 from ...core.snapshots import MAX_BYTES, TOO_LARGE, SnapshotService
 from ..protocol_schemas import ProtocolSchemas
+from ..storage.manifest import CommitConflict, FileStorage
+
+if TYPE_CHECKING:
+    from ...core.session import SessionService
 
 log = logging.getLogger("spielberg.nodes")
 
@@ -28,6 +35,11 @@ CLOSE_PROTOCOL_ERROR = 1002
 DEFAULT_COMMAND_TIMEOUT_S = 10.0
 # An over-size snapshot upload is read and discarded up to this much, then the connection drops.
 DRAIN_LIMIT = 16 * 1024 * 1024
+# Largest clip-upload chunk the hub accepts in one PUT (the iOS node sends 8 MiB).
+MAX_CHUNK = 64 * 1024 * 1024
+_CONTENT_RANGE = re.compile(r"^bytes ([0-9]+)-([0-9]+)/([0-9]+)$")
+_SESSION_ID = re.compile(r"^[0-9]{8}-[0-9]{6}(-[0-9]+)?$")
+COMMITTED_HEADER = "X-Committed-Bytes"
 
 
 @dataclass
@@ -56,12 +68,97 @@ class NodeEndpoint:
         self._links: dict[str, _Link] = {}
         self._pending: dict[str, _Pending] = {}
         self.snapshots: SnapshotService | None = None  # set by the composition root
+        self.sessions: SessionService | None = None  # set by the composition root (clip uploads)
+        self.storage: FileStorage | None = None
 
     def routes(self) -> list[WebSocketRoute | Route]:
         return [
             WebSocketRoute("/node", self.handle),
             Route("/snapshots/{request_id}", self.put_snapshot, methods=["PUT"]),
+            Route("/sessions/{session_id}/files/{filename}", self.clip_file, methods=["HEAD", "PUT"]),
         ]
+
+    # --- HTTP: HEAD / PUT /sessions/{session_id}/files/{filename} (protocol/http.md) ----------
+
+    async def clip_file(self, request: Request) -> Response:
+        session_id = request.path_params["session_id"]
+        filename = request.path_params["filename"]
+        peer = f"{request.client.host}:{request.client.port}" if request.client else None
+        where = {"peer": peer, "session_id": session_id, "file": filename, "method": request.method}
+        target = None
+        if self.sessions is not None and self.storage is not None and _SESSION_ID.match(session_id):
+            target = self.sessions.upload_target(session_id, filename)
+        if target is None:
+            if request.method == "PUT":
+                await self._drain(request)
+            log.warning("clip upload rejected: unknown session or file", extra={**where, "status": 404})
+            return Response(status_code=404)
+        session_dir, collected = target
+        assert self.storage is not None
+        try:
+            if request.method == "HEAD":
+                committed = await asyncio.to_thread(self.storage.committed_bytes, session_dir, filename)
+                return Response(status_code=200, headers={COMMITTED_HEADER: str(committed)})
+            status, committed = await self._put_chunk(request, session_dir, filename, collected)
+        except ClientDisconnect:
+            log.warning("clip upload: client disconnected mid-request", extra={**where, "status": 400})
+            return Response(status_code=400)
+        except OSError as exc:  # e.g. disk full: nothing half-written is counted
+            committed = None
+            with contextlib.suppress(OSError):
+                committed = await asyncio.to_thread(self.storage.committed_bytes, session_dir, filename)
+            log.error("clip upload: storage error", extra={**where, "status": 507, "error": repr(exc),
+                                                           "committed": committed})
+            headers = {COMMITTED_HEADER: str(committed)} if committed is not None else {}
+            return Response(status_code=507, headers=headers)
+        if status == 204:
+            log.debug("clip chunk committed", extra={**where, "committed": committed})
+        else:
+            log.warning("clip upload rejected", extra={**where, "status": status, "committed": committed})
+        headers = {COMMITTED_HEADER: str(committed)} if committed is not None else {}
+        return Response(status_code=status, headers=headers)
+
+    async def _put_chunk(self, request: Request, session_dir: str, filename: str,
+                         collected: bool) -> tuple[int, int | None]:
+        assert self.storage is not None
+        match = _CONTENT_RANGE.match(request.headers.get("content-range", "").strip())
+        if match is None:
+            await self._drain(request)
+            return 400, None
+        start, end, total = (int(g) for g in match.groups())
+        if end < start or end >= total:
+            await self._drain(request)
+            return 400, None
+        if end - start + 1 > MAX_CHUNK:
+            await self._drain(request)
+            return 413, None
+        body = bytearray()
+        async for chunk in request.stream():
+            body += chunk
+            if len(body) > end - start + 1:
+                break
+        if len(body) != end - start + 1:
+            await self._drain(request)
+            return 400, None
+        if collected:
+            return 409, await asyncio.to_thread(self.storage.committed_bytes, session_dir, filename)
+        # The storage lock makes the offset check and the append atomic (no per-file lock here).
+        try:
+            committed = await asyncio.to_thread(self.storage.append_chunk, session_dir, filename, start,
+                                                bytes(body), total)
+        except CommitConflict as conflict:
+            return 409, conflict.committed
+        return 204, committed
+
+    @staticmethod
+    async def _drain(request: Request) -> None:
+        """Read (bounded) what's left of a rejected body, so the client sees the status code."""
+        drained = 0
+        with contextlib.suppress(Exception):
+            async for chunk in request.stream():
+                drained += len(chunk)
+                if drained > DRAIN_LIMIT:
+                    break
 
     # --- HTTP: PUT /snapshots/{request_id} (protocol/http.md) -------------------------------
 

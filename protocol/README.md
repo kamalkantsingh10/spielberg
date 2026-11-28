@@ -20,7 +20,10 @@ the same change as every implementation it affects.
 | `messages/settings.changed.schema.json` | node -> hub: `{changes, source: "local", age_ms?}` when settings change on the phone itself (zoom taps) |
 | `messages/part.started.schema.json` | node -> hub: `{session_id, segment_index, part, filename, start_device_ns?, age_ms?}` |
 | `messages/part.ended.schema.json` | node -> hub: `{session_id, segment_index, part, filename, bytes, end_device_ns?, age_ms?}` |
-| `manifest.schema.json` | `manifest.json` in each session folder: session, devices by `node_id`, state history, segments -> parts (named clips), markers, settings_changes |
+| `messages/collect.request.schema.json` | hub -> node: `{session_id, files:[{filename, start_hub_ns?}]}`; reply at once, then upload each file (`http.md`) |
+| `messages/file.complete.schema.json` | node -> hub: `{session_id, filename, bytes, sha256}` after a file's last chunk; the hub verifies, then the file is collected |
+| `messages/file.failed.schema.json` | node -> hub: `{session_id, filename, reason}`: missing on the phone, or the upload gave up |
+| `manifest.schema.json` | `manifest.json` in each session folder: session, devices by `node_id`, state history, segments -> parts (named clips, with `collected`, `sha256`, `collected_wall`), markers, settings_changes |
 | `errors.json` | The AD-10 error object `{code, message, device?}` and the list of codes |
 | `http.md` | HTTP routes for binaries (snapshots, clip uploads) |
 | `examples/` | Example frames, e.g. the real iPhone 17 Pro `capabilities.report` captured from the phone on 2026-11-28 (schema-tested in `hub/tests/`) |
@@ -54,7 +57,7 @@ After the handshake the hub sends commands on the same socket. The node answers 
 `reply {ok: true}` or `error {code, message}`, carrying the command's `id`. The hub waits
 `command_timeout_s` (hub.toml, default 10 s); no answer counts as `DEVICE_OFFLINE`, and a late
 answer is logged as `node.reply_unmatched`. Node events (`part.started`, `part.ended`,
-`settings.changed`) carry their own fresh `id`.
+`settings.changed`, `file.complete`, `file.failed`) carry their own fresh `id`.
 
 - `record.start` / `record.stop`: the node sends `part.started` (or `part.ended`) first, then
   the `reply`. A node that loses the link keeps recording (AD-13) and sends any part events it
@@ -118,12 +121,34 @@ and never disturbs the recording. The capabilities report may name the frame sou
 `session_id` is the hub's local `YYYYMMDD-HHMMSS`, with `-2`, `-3` ... when that folder already
 exists (a new session in the same second).
 
+### Collection (`collect.request`)
+
+When a session ends the hub moves it `ended -> collecting` by itself (`auto_collect` in hub.toml,
+default true) and sends each camera `collect.request` for its parts that aren't collected yet. The
+node replies `reply {ok: true}`, then uploads in the background (`http.md`: HEAD for the
+committed bytes, then `PUT` chunks with `Content-Range`) and sends `file.complete {session_id,
+filename, bytes, sha256}` after each file's last chunk, or `file.failed {session_id, filename,
+reason}` (missing on the phone, upload gave up). The hub verifies size and SHA-256 and marks the
+part `collected: true` (event `file.collected`), or logs `file.verify_failed` and leaves it
+pending. When every part is collected the session is `done`. A device offline at collect time
+stays pending and gets a new `collect.request` when it reconnects; `collect_files` re-sends the
+requests by hand. The node never uploads while it records (a `record.start` pauses the upload
+after the current chunk) and never deletes its copy. A new session may be created while an old
+one is still collecting; file and part events route to their own session by `session_id`.
+
+```json
+{"v":"1.0","type":"collect.request","id":"c7","session_id":"20261128-140322","files":[{"filename":"test-shot_iphone17_01.mov"}]}
+{"v":"1.0","type":"reply","id":"c7","ok":true}
+{"v":"1.0","type":"file.complete","id":"e4","session_id":"20261128-140322","filename":"test-shot_iphone17_01.mov","bytes":61234567,"sha256":"9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"}
+```
+
 ## Session folder
 
-`<folder>/<session_id>/` holds `manifest.json` and `clips.csv`, both rewritten atomically
-(temp file + rename) after every change. `clips.csv` has one row per clip file:
-`name,camera,file,start_wall,end_wall,duration_s,start_hub_ns,end_hub_ns` (the end fields are
-empty while it is recording).
+`<folder>/<session_id>/` is flat: `manifest.json`, `clips.csv` and the clip files (plus
+`<filename>.part` only while a file is in flight). `manifest.json` and `clips.csv` are rewritten
+atomically (temp file + rename) after every change. `clips.csv` has one row per clip file:
+`name,camera,file,start_wall,end_wall,duration_s,start_hub_ns,end_hub_ns,collected` (the end
+fields are empty while it is recording; `collected` is `yes` or `no`).
 
 ## Example handshake
 

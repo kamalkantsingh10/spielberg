@@ -43,5 +43,6 @@ def test_illegal_transition_leaves_state_unchanged():
     assert sm.allowed() == [Trigger.CREATE_SESSION, Trigger.KEYPAD_START]
 
 
-def test_done_is_terminal():
-    assert not [t for (s, t) in TRANSITIONS if s is State.DONE]
+def test_done_only_reopens_for_a_late_part():
+    assert [t for (s, t) in TRANSITIONS if s is State.DONE] == [Trigger.COLLECT]
+    assert next_state(State.ENDED, Trigger.COLLECTED) is State.DONE  # nothing to collect

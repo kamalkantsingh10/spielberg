@@ -6,12 +6,15 @@ import UIKit
 /// The link to the Spielberg hub: finds it over mDNS (`_spielberg._tcp`), opens
 /// `ws://<host>:<port>/node`, sends `hello`, waits for `hello.ack`, then sends
 /// the `capabilities.report`. After that it runs hub commands (`camera.configure`,
-/// `record.start`, `record.stop`, `snapshot.request`), answering each with `reply` or `error`
+/// `record.start`, `record.stop`, `snapshot.request`, `collect.request`), answering each with `reply` or `error`
 /// under the command's id (a snapshot's JPEG then goes up with `PUT /snapshots/{request_id}`
 /// to the same host and port), and forwards the camera's `part.started` / `part.ended` and local
 /// `settings.changed` (zoom taps and pinches on the phone). On close or
 /// failure it reconnects with backoff (1, 2, 4… capped at 10 s). A dropped link never
 /// stops a recording (AD-13); part events from while it was down are sent on reconnect.
+/// A `collect.request` hands the files to the `Uploader` (resumable PUTs to the same host and
+/// port, paused while recording or in the background), which reports `file.complete` /
+/// `file.failed`. Those are sent only while linked (the hub re-requests after a reconnect).
 ///
 /// Threading: everything runs on the main queue (browser, resolver and
 /// URLSession delegate callbacks are all delivered there).
@@ -34,6 +37,8 @@ final class HubClient: NSObject, ObservableObject {
     /// Keychain problem with the node id (e.g. "identity not saved: -25300"); stays until fixed.
     @Published private(set) var identityError: String?
     @Published private(set) var label: String = Identity.label
+    /// Clip upload status line ("⬆ 2/3 files 45%"), nil when nothing is uploading.
+    @Published private(set) var uploadStatus: String?
 
     var statusText: String {
         switch status {
@@ -75,6 +80,8 @@ final class HubClient: NSObject, ObservableObject {
         config.timeoutIntervalForRequest = 5
         return URLSession(configuration: config)
     }()
+    private let uploader = Uploader()
+    private var recordingObserver: AnyCancellable?
     private var helloID: String?
     private var handshakeDone = false
     /// True once the capabilities report went out on the current socket; commands and
@@ -93,6 +100,7 @@ final class HubClient: NSObject, ObservableObject {
     private var pingTimer: Timer?
     private var awaitingPong = false
     private var notificationToken: NSObjectProtocol?
+    private var backgroundToken: NSObjectProtocol?
 
     // MARK: Lifecycle
 
@@ -102,12 +110,24 @@ final class HubClient: NSObject, ObservableObject {
         started = true
         self.camera = camera
         camera.onNodeEvent = { [weak self] body in self?.sendNodeEvent(body) }
+        uploader.onEvent = { [weak self] body in self?.sendFileEvent(body) }
+        uploader.onStatus = { [weak self] text in self?.uploadStatus = text }
+        uploader.onActive = { [weak camera] active in camera?.setUploading(active) }
+        // Never upload while recording: a record.start pauses after the current chunk.
+        recordingObserver = camera.$recordingState.sink { [weak self] state in
+            self?.uploader.setPaused(state != .idle, reason: .recording)
+        }
+        // Foreground only (AD-13): pause when the app goes to the background; didBecomeActive resumes.
+        backgroundToken = NotificationCenter.default.addObserver(
+            forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main
+        ) { [weak self] _ in self?.uploader.setPaused(true, reason: .background) }
         status = .searching
         loadNodeID()
         notificationToken = NotificationCenter.default.addObserver(
             forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main
         ) { [weak self] _ in
             guard let self else { return }
+            self.uploader.setPaused(false, reason: .background)
             // Retry a denied or failed browser when the app comes back (e.g. from Settings).
             if self.status == .permissionDenied || self.browserFailed { self.startBrowser() }
             // Notice a link that died while we were away without waiting for the timer.
@@ -269,6 +289,7 @@ final class HubClient: NSObject, ObservableObject {
         }
         hubHost = host
         hubHTTPBase = "http://\(urlHost):\(port)"
+        uploader.setBase(hubHTTPBase)
         handshakeDone = false
         helloID = nil
         lastError = nil
@@ -361,7 +382,7 @@ final class HubClient: NSObject, ObservableObject {
         case "hello.ack" where !handshakeDone && frame["id"] as? String == helloID:
             handshakeDone = true
             sendCapabilities(on: task)
-        case "camera.configure", "record.start", "record.stop", "snapshot.request":
+        case "camera.configure", "record.start", "record.stop", "snapshot.request", "collect.request":
             guard reportSent, let id = frame["id"] as? String else { break }
             runCommand(type, id: id, frame: frame, on: task)
         case "error":
@@ -446,9 +467,34 @@ final class HubClient: NSObject, ObservableObject {
                 }
                 self.uploadSnapshot(data, to: url)
             }
+        case "collect.request":
+            guard let sessionID = frame["session_id"] as? String,
+                  let files = frame["files"] as? [[String: Any]], !files.isEmpty else {
+                return done(.unsupported("collect.request needs session_id and files"))
+            }
+            let names = files.compactMap { $0["filename"] as? String }
+            // session_id is a folder name under Documents: only the hub's YYYYMMDD-HHMMSS(-N) form.
+            guard names.count == files.count, names.allSatisfy({ !$0.contains("/") && !$0.hasPrefix(".") }),
+                  sessionID.range(of: #"^[0-9]{8}-[0-9]{6}(-[0-9]+)?$"#, options: .regularExpression) != nil else {
+                return done(.unsupported("bad file name in collect.request"))
+            }
+            // Reply first; the upload runs in the background (paused while recording).
+            done(nil)
+            uploader.enqueue(sessionID: sessionID, filenames: names)
         default:
             break
         }
+    }
+
+    /// `file.complete` / `file.failed` from the uploader. Only sent while linked: queued ones
+    /// would need `age_ms`, and the hub asks again after a reconnect anyway (the re-upload is
+    /// then just a HEAD showing every byte committed).
+    private func sendFileEvent(_ body: [String: Any]) {
+        guard let task = socket, reportSent else { return }
+        var frame = body
+        frame["v"] = "1.0"
+        frame["id"] = Self.newID()
+        send(frame, on: task)
     }
 
     /// `PUT /snapshots/{request_id}` with `Content-Type: image/jpeg` (protocol/http.md).
@@ -577,6 +623,7 @@ final class HubClient: NSObject, ObservableObject {
     }
 
     private func closeSocket() {
+        uploader.setBase(nil) // uploads wait for the link
         pingTimer?.invalidate()
         pingTimer = nil
         awaitingPong = false

@@ -3,6 +3,7 @@ temp session folder."""
 
 import asyncio
 import csv
+import hashlib
 import json
 import uuid
 from pathlib import Path
@@ -106,11 +107,14 @@ async def scenario(hub: Hub, folder: Path) -> None:
         assert [e["name"] for e in events if e["type"] == "record.auto_stop"] == ["establishing"]
 
         ended = await ok(mcp, "end_session")
-        assert ended["state"] == "ended"
+        assert ended["state"] == "collecting"  # auto_collect: the clips upload by themselves
+        assert [r["device"] for r in ended["collect"]] == ["iphone17"]
+        await wait_for(lambda s: s["session"]["state"] == "done", mcp)
 
         manifest = json.loads((path / "manifest.json").read_text())
         ProtocolSchemas().validate_manifest(manifest)
-        assert manifest["state"] == "ended"
+        assert manifest["state"] == "done"
+        assert [h["state"] for h in manifest["state_history"]][-3:] == ["ended", "collecting", "done"]
         [seg] = manifest["segments"]
         p1, p2, p3 = [p for p in seg["parts"] if p["label"] == "iphone17"]
         assert [p["filename"] for p in (p1, p2, p3)] == [
@@ -123,11 +127,20 @@ async def scenario(hub: Hub, folder: Path) -> None:
         assert [r["file"] for r in rows] == [p["filename"] for p in seg["parts"]]
         assert rows[2]["name"] == "establishing" and rows[2]["camera"] == "iphone17"
         assert 1.9 <= float(rows[2]["duration_s"]) < 3 and rows[2]["end_wall"]
+        # Collected: flat folder, every clip verified by size and sha256, no .part left.
+        assert {r["collected"] for r in rows} == {"yes"}
+        assert sorted(f.name for f in path.iterdir()) == sorted(
+            ["manifest.json", "clips.csv"] + [p["filename"] for p in seg["parts"]])
+        for p in seg["parts"]:
+            data = (path / p["filename"]).read_bytes()
+            assert p["collected"] and p["collected_wall"] and p["bytes"] == len(data)
+            assert p["sha256"] == hashlib.sha256(data).hexdigest()
+            assert data == cams["iphone17"].files[(created["session_id"], p["filename"])]
 
         # Cancel: end_session while armed.
         again = await ok(mcp, "create_session", folder=str(folder))
         cancelled = await ok(mcp, "end_session")
-        assert cancelled["state"] == "ended" and cancelled["results"] == []
+        assert cancelled["state"] == "done" and cancelled["results"] == []  # nothing to collect
         assert json.loads((Path(again["path"]) / "manifest.json").read_text())["segments"] == []
 
     for ws, task in links:

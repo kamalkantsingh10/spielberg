@@ -126,7 +126,9 @@ def test_snapshot_matrix(tmp_path: Path):
         manifest = json.loads((Path(created["path"]) / "manifest.json").read_text())
         [seg] = manifest["segments"]
         assert [p["filename"] for p in seg["parts"]] == ["snap_iphone17_01.mov"]
-        assert sorted(p.name for p in Path(created["path"]).iterdir()) == ["clips.csv", "manifest.json"]
+        # No snapshot ever lands in the session folder (the clip itself may be collecting).
+        names = {p.name for p in Path(created["path"]).iterdir()}
+        assert names - {"snap_iphone17_01.mov", "snap_iphone17_01.mov.part"} == {"clips.csv", "manifest.json"}
         for ws, task in links:
             await ws.close()
             await task

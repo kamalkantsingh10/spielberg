@@ -1,6 +1,7 @@
 """AD-1 session state machine as a pure transition table.
 
 idle -> armed -> recording <-> paused -> ended -> collecting -> done
+(ended -> done when there is nothing to collect; done -> collecting when a late part arrives)
 (plus the keypad shortcut idle -> recording, and armed -> ended: end_session before anything
 was recorded cancels the session).
 """
@@ -45,6 +46,8 @@ TRANSITIONS: dict[tuple[State, Trigger], State] = {
     (State.PAUSED, Trigger.END): State.ENDED,
     (State.ENDED, Trigger.COLLECT): State.COLLECTING,
     (State.COLLECTING, Trigger.COLLECTED): State.DONE,
+    (State.ENDED, Trigger.COLLECTED): State.DONE,  # nothing to collect (cancel, or all already in)
+    (State.DONE, Trigger.COLLECT): State.COLLECTING,  # a late part arrived after done
 }
 
 

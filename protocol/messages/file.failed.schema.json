@@ -1,0 +1,21 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://spielberg.local/protocol/messages/file.failed.schema.json",
+  "title": "file.failed (node -> hub)",
+  "description": "Event: the node cannot upload a requested file: it is missing on the phone, or the upload gave up (e.g. repeated HTTP errors). The hub logs it and keeps the file pending; collect_files retries and reports it.",
+  "allOf": [{ "$ref": "envelope.schema.json" }],
+  "type": "object",
+  "required": ["v", "type", "id", "session_id", "filename", "reason"],
+  "additionalProperties": false,
+  "properties": {
+    "v": true,
+    "type": { "const": "file.failed" },
+    "id": true,
+    "session_id": {
+      "type": "string",
+      "pattern": "^[0-9]{8}-[0-9]{6}(-[0-9]+)?$"
+    },
+    "filename": { "$ref": "part.started.schema.json#/$defs/filename" },
+    "reason": { "type": "string", "minLength": 1, "maxLength": 500 }
+  }
+}

@@ -1,0 +1,22 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://spielberg.local/protocol/messages/file.complete.schema.json",
+  "title": "file.complete (node -> hub)",
+  "description": "Event: the node has uploaded every byte of a requested file (its last PUT chunk got 204). bytes is the file size and sha256 the lower-case hex SHA-256 of the whole file. The hub checks both against what it received, then renames <filename>.part to <filename>; only then is the file collected. A mismatch deletes the .part (the next collect starts from 0).",
+  "allOf": [{ "$ref": "envelope.schema.json" }],
+  "type": "object",
+  "required": ["v", "type", "id", "session_id", "filename", "bytes", "sha256"],
+  "additionalProperties": false,
+  "properties": {
+    "v": true,
+    "type": { "const": "file.complete" },
+    "id": true,
+    "session_id": {
+      "type": "string",
+      "pattern": "^[0-9]{8}-[0-9]{6}(-[0-9]+)?$"
+    },
+    "filename": { "$ref": "part.started.schema.json#/$defs/filename" },
+    "bytes": { "type": "integer", "minimum": 0 },
+    "sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" }
+  }
+}

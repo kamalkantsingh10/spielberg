@@ -6,6 +6,10 @@ Timing is the hub's clock only: a part starts and ends at the hub_ns when part.s
 part.ended arrives. Clip files are named by the hub, session-unique: <name>_<label>_<NN>.mov,
 NN counting up per (name, label) from 01. Segments stay internal (manifest only).
 
+Sessions are kept by session_id after they end (Story 1.7): a finished session collects its clip
+files (ended -> collecting -> done) while a new one may already be armed or recording. Part and
+file events route to their own session by session_id. `session` is the latest one.
+
 Multi-device commands are not atomic: the per-device commands run concurrently and each call
 returns one result per device, `{device, ok}` or `{device, error}` (AD-1). Calls in the wrong
 state raise INVALID_STATE. Session commands queue on one lock, so they never interleave.
@@ -38,12 +42,18 @@ TARGET_FORMAT = {"width": 3840, "height": 2160, "fps": 30, "codec": "hevc"}
 # A failed auto-stop is retried after this delay, doubling up to AUTO_STOP_RETRY_MAX_S.
 AUTO_STOP_RETRY_S = 0.25
 AUTO_STOP_RETRY_MAX_S = 5.0
+# Automatic re-requests of a file after file.failed / file.verify_failed (with auto_collect);
+# after these, collect_files is the retry.
+AUTO_RETRY_DELAYS_S = (10.0, 30.0, 60.0)
 # Suffixes tried when <session_id>/ already exists (create right after a cancel, same second).
 MAX_SESSION_ID_SUFFIX = 99
 T = TypeVar("T")
 NAME_MAX_LEN = 40
 CLIP_EXT = "mov"  # the iOS node; per-platform extensions come with the Android stories
-CSV_COLUMNS = ("name", "camera", "file", "start_wall", "end_wall", "duration_s", "start_hub_ns", "end_hub_ns")
+CSV_COLUMNS = ("name", "camera", "file", "start_wall", "end_wall", "duration_s", "start_hub_ns", "end_hub_ns",
+               "collected")
+# A session takes commands (start, stop, markers, settings) only in these states.
+OPEN_STATES = frozenset({State.IDLE, State.ARMED, State.RECORDING, State.PAUSED})
 _SPLIT_SUFFIX = re.compile(r"_p[0-9]+$")
 
 
@@ -100,6 +110,14 @@ class Part:
     bytes: int | None = None
     start_device_ns: int | None = None
     end_device_ns: int | None = None
+    # Collection (Story 1.7): verified in the session folder, with its hash and when.
+    collected: bool = False
+    sha256: str | None = None
+    collected_wall: str | None = None
+    # Last file.failed / verify failure reason while pending (status only, not in the manifest).
+    failed: str | None = None
+    verifying: bool = False  # a file.complete is being checked off the event loop
+    auto_retries: int = 0
 
     @property
     def open(self) -> bool:
@@ -120,6 +138,9 @@ class Part:
             "bytes": self.bytes,
             "start_device_ns": self.start_device_ns,
             "end_device_ns": self.end_device_ns,
+            "collected": self.collected,
+            "sha256": self.sha256,
+            "collected_wall": self.collected_wall,
         }
 
     def csv_row(self) -> dict[str, str]:
@@ -133,6 +154,7 @@ class Part:
             "duration_s": f"{(end - start) / 1e9:.3f}" if start is not None and end is not None else "",
             "start_hub_ns": "" if start is None else str(start),
             "end_hub_ns": "" if end is None else str(end),
+            "collected": "yes" if self.collected else "no",
         }
 
 
@@ -186,6 +208,17 @@ class Session:
     def csv_rows(self) -> list[dict[str, str]]:
         return [p.csv_row() for seg in self.segments for p in seg.parts]
 
+    @property
+    def parts(self) -> list[Part]:
+        return [p for seg in self.segments for p in seg.parts]
+
+    def pending(self) -> list[Part]:
+        """Parts whose file is not in the session folder yet."""
+        return [p for p in self.parts if not p.collected]
+
+    def find_part(self, node_id: str | None, filename: str) -> Part | None:
+        return next((p for p in self.parts if p.filename == filename and node_id in (None, p.node_id)), None)
+
     def next_clip(self, name: str, device: Device) -> Clip:
         n = self.clip_counts.get((name, device.label), 0) + 1
         self.clip_counts[(name, device.label)] = n
@@ -231,6 +264,7 @@ class SessionService:
         storage: Storage,
         scheduler: Scheduler | None = None,
         default_folder: str | None = None,
+        auto_collect: bool = True,
     ) -> None:
         self._clock = clock
         self._wall = wall
@@ -240,6 +274,9 @@ class SessionService:
         self._storage = storage
         self._scheduler = scheduler
         self._default_folder = default_folder
+        self._auto_collect = auto_collect
+        # Every session of this hub process, by session_id; `session` is the latest.
+        self.sessions: dict[str, Session] = {}
         self.session: Session | None = None
         self._lock = asyncio.Lock()
         self._busy: str | None = None  # the command holding the lock, for get_status
@@ -247,6 +284,7 @@ class SessionService:
         self._timers: dict[str, Cancellable] = {}
         # node_ids with a record.start in flight: their part.started is expected, not stray.
         self._starting: set[str] = set()
+        self._tasks: set[asyncio.Future[None]] = set()  # file verifications in flight
         registry.set_node_event_sink(self.on_node_event)
         registry.set_node_ready_sink(self.on_node_ready)
 
@@ -256,7 +294,7 @@ class SessionService:
         self, folder: str | None = None, planned_duration_s: int = DEFAULT_PLANNED_DURATION_S
     ) -> dict[str, Any]:
         async with self._exclusive("create_session"):
-            if self.session is not None and self.session.state is not State.ENDED:
+            if self.session is not None and self.session.state in OPEN_STATES:
                 raise HubError(
                     INVALID_STATE, f"session {self.session.session_id} is {self.session.state.value}; end it first"
                 )
@@ -276,6 +314,7 @@ class SessionService:
                 planned_duration_s=planned_duration_s,
             )
             self.session = s
+            self.sessions[session_id] = s
             self._events.append(ev.SESSION_CREATED, session_id=session_id, path=path, planned_duration_s=planned_duration_s)
             self._transition(s, Trigger.CREATE_SESSION)
             cameras = self._registry.connected()
@@ -302,6 +341,8 @@ class SessionService:
         """<folder>/<session_id>/, suffixing -2, -3 ... when that folder already exists."""
         for n in range(1, MAX_SESSION_ID_SUFFIX + 1):
             session_id = base_id if n == 1 else f"{base_id}-{n}"
+            if session_id in self.sessions:  # same second, another folder: ids stay unique
+                continue
             try:
                 return session_id, self._storage.create_session_dir(folder, session_id)
             except SessionDirExists:
@@ -450,13 +491,186 @@ class SessionService:
                 s.live.clear()
                 self._events.append(ev.LIVE_SET, session_id=s.session_id, live=[], change="cleared", reason="end_session")
             self._save(s)
+            collect: list[dict[str, Any]] = []
+            if not s.parts:
+                self._transition(s, Trigger.COLLECTED)  # cancelled / nothing recorded: done
+                self._save(s)
+            elif self._auto_collect:
+                collect = await self._start_collection(s, "auto_collect")
             return {
                 "session_id": s.session_id,
                 "path": s.path,
                 "state": s.state.value,
                 "results": results,
                 "not_stopped": still_live,
+                "collect": collect,
             }
+
+    # --- collection (Story 1.7) ---------------------------------------------------------------
+
+    async def collect_files(self, session_id: str | None = None) -> dict[str, Any]:
+        """Send collect.request again for every part of that session (default: the latest) that
+        isn't collected yet. From 'ended' this starts the collection. Offline devices stay
+        pending (they are asked again when they reconnect)."""
+        async with self._exclusive("collect_files"):
+            if session_id is None:
+                s = self.session
+                if s is None:
+                    raise HubError(INVALID_STATE, "no session yet")
+            else:
+                found = self.sessions.get(session_id) if isinstance(session_id, str) else None
+                if found is None:
+                    raise HubError(UNSUPPORTED, f"unknown session {session_id!r}")
+                s = found
+            if s.state in OPEN_STATES:
+                raise HubError(INVALID_STATE, f"session {s.session_id} is {s.state.value}; end it first")
+            requests = await self._start_collection(s, "collect_files")
+            return {**self._collection_summary(s), "requests": requests}
+
+    def _collection_summary(self, s: Session) -> dict[str, Any]:
+        pending = []
+        for p in s.pending():
+            entry: dict[str, Any] = {"device": p.label, "filename": p.filename}
+            if p.failed is not None:
+                entry["failed"] = p.failed
+            pending.append(entry)
+        return {"session_id": s.session_id, "state": s.state.value, "pending": pending,
+                "collected": sum(1 for p in s.parts if p.collected)}
+
+    async def _start_collection(self, s: Session, reason: str, node_id: str | None = None) -> list[dict[str, Any]]:
+        """ended -> collecting (-> done when nothing is missing), then ask each device for its
+        missing files. Call with the lock held."""
+        if s.state is State.ENDED:
+            # Nothing missing: straight to done (no empty 'collecting' in the history).
+            self._transition(s, Trigger.COLLECT if s.pending() else Trigger.COLLECTED)
+        self._maybe_done(s)
+        self._save(s)
+        by_node: dict[str, list[Part]] = {}
+        for p in s.pending():
+            if node_id is None or p.node_id == node_id:
+                by_node.setdefault(p.node_id, []).append(p)
+        if s.state is not State.COLLECTING or not by_node:
+            return []
+        return await _each(list(by_node.items()), lambda item: self._request(s, item[0], item[1], reason))
+
+    async def _request(self, s: Session, nid: str, parts: list[Part], reason: str) -> dict[str, Any]:
+        """One collect.request to one device. Call with the lock held."""
+        files = [{"filename": p.filename, **({"start_hub_ns": p.start_hub_ns} if p.start_hub_ns is not None else {})}
+                 for p in parts]
+        device = self._registry.get(nid)
+        if device is None or not device.connected:
+            result = self._offline(parts[0].label, "collect.request")
+        else:
+            result = await self._command(device, "collect.request", {"session_id": s.session_id, "files": files})
+        result["files"] = [f["filename"] for f in files]
+        self._events.append(ev.COLLECT_REQUESTED, session_id=s.session_id, node_id=nid, label=parts[0].label,
+                            files=result["files"], reason=reason, ok=bool(result.get("ok")))
+        return result
+
+    def _schedule_retry(self, s: Session, part: Part) -> None:
+        """After file.failed / verify_failed: ask for that file again after 10, 30, 60 s
+        (auto_collect only); then collect_files is the retry. Each retry is logged."""
+        if not self._auto_collect or self._scheduler is None or part.auto_retries >= len(AUTO_RETRY_DELAYS_S):
+            return
+        delay = AUTO_RETRY_DELAYS_S[part.auto_retries]
+        part.auto_retries += 1
+        attempt = part.auto_retries
+
+        async def retry() -> None:
+            async with self._exclusive("collect_retry"):
+                if s.state is not State.COLLECTING or part.collected or part.verifying:
+                    return
+                self._events.append(ev.COLLECT_RETRY, session_id=s.session_id, node_id=part.node_id,
+                                    label=part.label, filename=part.filename, attempt=attempt, delay_s=delay,
+                                    reason=part.failed)
+                await self._request(s, part.node_id, [part], "auto_retry")
+
+        self._scheduler.call_later(delay, retry)
+
+    def _collect_later(self, s: Session, node_id: str, reason: str) -> None:
+        """Request a device's missing files of `s` from a sync handler (via the scheduler)."""
+        if self._scheduler is None:
+            return
+
+        async def go() -> None:
+            async with self._exclusive("collect"):
+                if s.state is State.COLLECTING:
+                    await self._start_collection(s, reason, node_id=node_id)
+
+        self._scheduler.call_later(0, go)
+
+    def _maybe_done(self, s: Session) -> None:
+        if s.state is State.COLLECTING and not s.pending():
+            self._transition(s, Trigger.COLLECTED)
+
+    def upload_target(self, session_id: str, filename: str) -> tuple[str, bool] | None:
+        """For the upload routes: (session folder, collected?) when `filename` is a part the hub
+        assigned in that session, else None (404)."""
+        s = self.sessions.get(session_id)
+        if s is None or "/" in filename or "\\" in filename or filename.startswith("."):
+            return None
+        part = s.find_part(None, filename)
+        return None if part is None else (s.path, part.collected)
+
+    def _on_file_event(self, device: Device, msg: dict[str, Any], wall: str) -> None:
+        mtype, filename = msg["type"], msg["filename"]
+        body = {k: v for k, v in msg.items() if k not in ENVELOPE_KEYS}
+        s = self.sessions.get(msg["session_id"])
+        part = s.find_part(device.node_id, filename) if s is not None else None
+        if s is None or part is None:
+            self._events.append(ev.FILE_UNMATCHED, node_id=device.node_id, label=device.label, kind=mtype,
+                                reason="unknown session" if s is None else "not a part of this device", **body)
+            return
+        if mtype == "file.failed":
+            part.failed = msg["reason"]
+            self._events.append(ev.FILE_FAILED, node_id=device.node_id, label=device.label, **body)
+            self._schedule_retry(s, part)
+            return
+        if part.collected or part.verifying:
+            self._events.append(ev.FILE_UNMATCHED, node_id=device.node_id, label=device.label, kind=mtype,
+                                reason="already collected" if part.collected else "verification in progress", **body)
+            return
+        if part.bytes is not None and part.bytes != msg["bytes"]:
+            # Recorded both ways; the hub still checks the upload against what the node reports.
+            self._events.append(ev.FILE_SIZE_MISMATCH, node_id=device.node_id, label=device.label,
+                                part_ended_bytes=part.bytes, **body)
+        part.verifying = True
+        # Verifying may re-hash a multi-GB clip: off the event loop, then applied under the lock.
+        self._spawn(self._verify(s, part, device, msg, body, wall))
+
+    async def _verify(self, s: Session, part: Part, device: Device, msg: dict[str, Any],
+                      body: dict[str, Any], wall: str) -> None:
+        try:
+            problem = await asyncio.to_thread(self._storage.finish_file, s.path, msg["filename"], msg["bytes"],
+                                              msg["sha256"])
+        except Exception as exc:  # disk trouble: the part stays pending, a retry can fix it
+            problem = f"{type(exc).__name__}: {exc}"
+        async with self._exclusive("file.complete"):
+            part.verifying = False
+            if problem is not None:
+                part.failed = problem
+                self._events.append(ev.FILE_VERIFY_FAILED, node_id=device.node_id, label=device.label,
+                                    reason=problem, **body)
+                self._schedule_retry(s, part)
+                return
+            part.collected, part.sha256, part.bytes, part.collected_wall = True, msg["sha256"], msg["bytes"], wall
+            part.failed = None
+            self._events.append(ev.FILE_COLLECTED, node_id=device.node_id, label=device.label, **body)
+            self._maybe_done(s)
+            self._save(s)
+
+    def _spawn(self, coro: Awaitable[None]) -> None:
+        task = asyncio.ensure_future(coro)
+        self._tasks.add(task)  # keep a reference until it finishes
+        task.add_done_callback(self._tasks.discard)
+
+    def _collect_on_reconnect(self, device: Device) -> None:
+        """A device came back: ask it again for its missing files in every collecting session."""
+        if self._scheduler is None:
+            return
+        for s in self.sessions.values():
+            if s.state is State.COLLECTING and any(p.node_id == device.node_id for p in s.pending()):
+                self._collect_later(s, device.node_id, "reconnect")
 
     async def configure_camera(
         self,
@@ -500,7 +714,7 @@ class SessionService:
             self._result(d, "camera.configure", None)
             applied = applied_from_reply(body, reply)
             s = self.session
-            if s is not None and s.state is not State.ENDED and all(k in applied for k in FORMAT_KEYS):
+            if s is not None and s.state in OPEN_STATES and all(k in applied for k in FORMAT_KEYS):
                 sd = s.devices.setdefault(d.node_id, SessionDevice(d.label, d.capabilities.get("model")))
                 sd.configured = {k: applied[k] for k in FORMAT_KEYS}
             self._settings_changed(d, "hub", applied, self._clock.monotonic_ns(),
@@ -511,7 +725,7 @@ class SessionService:
     def _is_recording(self, device: Device) -> bool:
         """An open clip on this device, as far as the hub knows (live set, open part, node report)."""
         s = self.session
-        if s is not None and s.state is not State.ENDED:
+        if s is not None and s.state in OPEN_STATES:
             if device.node_id in s.live or device.node_id in self._starting:
                 return True
             if any(p.open and p.node_id == device.node_id for g in s.segments for p in g.parts):
@@ -528,7 +742,7 @@ class SessionService:
         if zoom_duration_s is not None and "zoom" in changes:
             entry["zoom_duration_s"] = zoom_duration_s
         s = self.session
-        active = s is not None and s.state is not State.ENDED and hub_ns >= s.created_hub_ns
+        active = s is not None and s.state in OPEN_STATES and hub_ns >= s.created_hub_ns
         self._events.append(ev.SETTINGS_CHANGED, session_id=s.session_id if active and s else None, **entry)
         if active and s is not None:
             s.settings_changes.append(entry)
@@ -572,8 +786,12 @@ class SessionService:
                 "markers": len(s.markers),
                 "planned_duration_s": s.planned_duration_s,
                 "manifest_error": s.manifest_error,
+                "pending_files": len(s.pending()),
+                "collected_files": sum(1 for p in s.parts if p.collected),
             }
-        return {"session": session, "devices": devices, "busy": self._busy}
+        collecting = [self._collection_summary(c) for c in self.sessions.values()
+                      if c.state is State.COLLECTING and c is not s]
+        return {"session": session, "collecting": collecting, "devices": devices, "busy": self._busy}
 
     # --- node facts (via DeviceRegistry) ------------------------------------------------------
 
@@ -582,11 +800,12 @@ class SessionService:
         active one is an orphan (hub restart, new session): logged; stop_recording([label]) stops it."""
         rs = device.recording_state
         s = self.session
-        active = s is not None and s.state is not State.ENDED
+        active = s is not None and s.state in OPEN_STATES
         if rs.get("recording") and not (active and s is not None and rs.get("session_id") == s.session_id):
             self._events.append(
                 ev.NODE_ORPHAN_RECORDING, node_id=device.node_id, label=device.label, recording_state=copy.deepcopy(rs)
             )
+        self._collect_on_reconnect(device)
 
     def on_node_event(self, device: Device, msg: dict[str, Any]) -> None:
         mtype = msg["type"]
@@ -598,17 +817,21 @@ class SessionService:
         if mtype == "settings.changed":
             self._settings_changed(device, msg["source"], msg["changes"], now, wall)
             return
+        if mtype in ("file.complete", "file.failed"):
+            self._on_file_event(device, msg, wall)
+            return
         if mtype == "part.started":
             device.recording_state = {"recording": True, "session_id": msg["session_id"],
                                       "segment_index": msg["segment_index"], "part": msg["part"]}
         else:
             device.recording_state = {"recording": False}
-        s = self.session
-        if s is None or msg["session_id"] != s.session_id:
+        # By session_id: a late part event of an older session lands in that session's manifest.
+        s = self.sessions.get(msg["session_id"])
+        if s is None:
             self._events.append(ev.PART_UNMATCHED, node_id=device.node_id, label=device.label, kind=mtype,
-                                reason="not the current session", **body)
+                                reason="unknown session", **body)
             if mtype == "part.started":
-                self._stop_stray(device, msg["session_id"], "not the current session")
+                self._stop_stray(device, msg["session_id"], "unknown session")
             return
         seg = next((g for g in s.segments if g.index == msg["segment_index"]), None)
         stem = _SPLIT_SUFFIX.sub("", msg["filename"].rsplit(".", 1)[0])
@@ -621,6 +844,7 @@ class SessionService:
                 self._stop_stray(device, s.session_id, reason)
             return
         part = seg.find(device.node_id, msg["filename"])
+        new_part = part is None
         if part is None:
             part = Part(device.node_id, device.label, clip.name, clip.clip, msg["part"], msg["filename"])
             seg.parts.append(part)
@@ -637,7 +861,13 @@ class SessionService:
                 self._stop_stray(device, s.session_id, f"late part.started (session {s.state.value})")
         else:
             part.end_hub_ns, part.end_wall = now, wall
-            part.bytes = msg["bytes"]
+            if part.collected:
+                # The verified size stays; a late part.ended must not overwrite it.
+                if msg["bytes"] != part.bytes:
+                    self._events.append(ev.PART_AFTER_COLLECTED, node_id=device.node_id, label=device.label,
+                                        collected_bytes=part.bytes, **body)
+            else:
+                part.bytes = msg["bytes"]
             part.end_device_ns = msg.get("end_device_ns")
             self._events.append(ev.PART_ENDED, node_id=device.node_id, label=device.label, name=clip.name,
                                 end_hub_ns=now, **body)
@@ -646,6 +876,11 @@ class SessionService:
             if not still_open and device.node_id in s.live:
                 self._cancel_auto_stop(device.node_id)
                 self._set_live(s, device, False, "part.ended")
+        if new_part and s.state in (State.COLLECTING, State.DONE):
+            # A late part of a finished session: collect it too.
+            if s.state is State.DONE:
+                self._transition(s, Trigger.COLLECT)
+            self._collect_later(s, device.node_id, "late_part")
         self._save(s)
 
     def _stop_stray(self, device: Device, session_id: str, reason: str) -> None:
@@ -711,7 +946,7 @@ class SessionService:
         return _Exclusive(self, op)
 
     def _active(self) -> Session:
-        if self.session is None or self.session.state is State.ENDED:
+        if self.session is None or self.session.state not in OPEN_STATES:
             raise HubError(INVALID_STATE, "no active session; call create_session first")
         return self.session
 

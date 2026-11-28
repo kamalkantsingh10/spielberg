@@ -46,7 +46,8 @@ def build_mcp(
             "list_devices shows every phone that has ever connected; poll get_events(since_seq) "
             "with the last seq you saw to follow what happens. A session goes create_session -> "
             "start_recording(name=...) / stop_recording (any number of short named clips) -> add_marker while recording -> "
-            "end_session. configure_camera changes lens, zoom (with a speed) and locks on one camera, "
+            "end_session; the clips then upload into the session folder by themselves (state collecting -> done; "
+            "collect_files retries what is missing). configure_camera changes lens, zoom (with a speed) and locks on one camera, "
             "also mid-recording; get_snapshot shows you the framing (a low-res JPEG), idle or recording. Devices are named by label (e.g. iphone17). Multi-device calls return one "
             "result per device, [{device, ok} | {device, error}]. Errors are {code, message, device?}."
         ),
@@ -118,8 +119,24 @@ def build_mcp(
 
     @mcp.tool()
     async def end_session() -> dict[str, Any]:
-        """Stop every live camera, then end the session ('ended'). From 'armed' this cancels it."""
+        """Stop every live camera, then end the session ('ended'). From 'armed' this cancels it.
+
+        With auto_collect (hub.toml, default on) the session then moves to 'collecting': each
+        camera uploads its clips into the session folder, verified by size and SHA-256, and the
+        session is 'done' when all are in. A new session may be created meanwhile."""
         return await _run(sessions.end_session())
+
+    @mcp.tool()
+    async def collect_files(session_id: str | None = None) -> dict[str, Any]:
+        """Ask the cameras again for every clip of a finished session that isn't in its folder
+        yet (default: the latest session). Starts the collection of an 'ended' session.
+
+        Returns {session_id, state, pending: [{device, filename, failed?}], collected: n,
+        requests}. Offline cameras stay pending and are asked again when they reconnect;
+        'failed' is the last reason a file didn't arrive (e.g. missing on the phone, hash
+        mismatch). INVALID_STATE while the session is still open; UNSUPPORTED for an unknown
+        session_id."""
+        return await _run(sessions.collect_files(session_id))
 
     @mcp.tool()
     async def configure_camera(

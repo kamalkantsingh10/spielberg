@@ -235,7 +235,8 @@
                     "integer",
                     "null"
                   ],
-                  "minimum": 0
+                  "minimum": 0,
+                  "description": "File size: from part.ended, then the verified size once collected."
                 },
                 "start_device_ns": {
                   "type": [
@@ -250,6 +251,25 @@
                     "null"
                   ],
                   "description": "Optional raw node clock value; unused."
+                },
+                "collected": {
+                  "type": "boolean",
+                  "description": "True once the file is in the session folder, verified by size and SHA-256 (Story 1.7)."
+                },
+                "sha256": {
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "pattern": "^[0-9a-f]{64}$",
+                  "description": "Lower-case hex SHA-256 of the collected file; null until collected."
+                },
+                "collected_wall": {
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "description": "Local ISO-8601 time the file was verified; null until collected."
                 }
               }
             }

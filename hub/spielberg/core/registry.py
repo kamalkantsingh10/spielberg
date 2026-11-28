@@ -26,7 +26,7 @@ PROTOCOL_VERSION = f"{SUPPORTED_MAJOR}.0"
 ENVELOPE_KEYS = frozenset({"v", "type", "id"})
 
 # Node facts after the handshake, handed to the session core.
-NODE_EVENT_TYPES = frozenset({"part.started", "part.ended", "settings.changed"})
+NODE_EVENT_TYPES = frozenset({"part.started", "part.ended", "settings.changed", "file.complete", "file.failed"})
 # Command answers. The adapter matches them to pending commands first; what's left is late.
 REPLY_TYPES = frozenset({"reply", "error"})
 
@@ -99,7 +99,7 @@ class DeviceRegistry:
         self._node_disconnect_sinks: list[Callable[[Device], None]] = []
 
     def set_node_event_sink(self, sink: Callable[[Device, dict[str, Any]], None]) -> None:
-        """Where post-handshake node facts (part.started / part.ended / settings.changed) go: the session core."""
+        """Where post-handshake node facts (part.started / part.ended / settings.changed / file.complete / file.failed) go: the session core."""
         self._node_event_sink = sink
 
     def set_node_ready_sink(self, sink: Callable[[Device], None]) -> None:

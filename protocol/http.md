@@ -9,8 +9,8 @@ reserved names, and the hub does not serve them.
 | --- | --- | --- |
 | `GET /node` (WebSocket upgrade) | Control link: JSON text frames, see `messages/` | Defined (Story 1.2) |
 | `PUT /snapshots/{request_id}` | Low-res JPEG answering a `snapshot.request` | Defined (Story 1.6) |
-| `PUT /sessions/{session_id}/files/{filename}` | Clip upload, resumable with `Content-Range` | To be defined (Story 1.7) |
-| `HEAD /sessions/{session_id}/files/{filename}` | Returns the committed byte count for resume | To be defined (Story 1.7) |
+| `PUT /sessions/{session_id}/files/{filename}` | Clip upload, resumable with `Content-Range` | Defined (Story 1.7) |
+| `HEAD /sessions/{session_id}/files/{filename}` | Returns the committed byte count for resume | Defined (Story 1.7) |
 
 ## `PUT /snapshots/{request_id}`
 
@@ -46,5 +46,58 @@ per device, in memory; snapshots are never written into a session folder.
 
 ## Clip files
 
-A file counts as collected only after the node sends `file.complete` with its SHA-256 and the
-hub has verified size and hash (AD-4).
+After a session ends the hub sends each node `collect.request {session_id, files:[{filename}]}`
+(`messages/collect.request.schema.json`). The node replies `reply {ok: true}`, then uploads each
+file in the background, one at a time, in chunks. A file counts as collected only after the node
+sends `file.complete` with its SHA-256 and the hub has verified size and hash (AD-4).
+
+`session_id` must be a session the hub knows, and `filename` one of the clip parts the hub
+assigned to that session (a part in its manifest). No path separators. Anything else is `404`.
+
+### `HEAD /sessions/{session_id}/files/{filename}`
+
+```
+HEAD http://<hub>:<node_port>/sessions/20261128-140322/files/test-shot_iphone17_01.mov
+
+200 OK
+X-Committed-Bytes: 41943040
+```
+
+`X-Committed-Bytes` is how many bytes of the file the hub has safely on disk (0 if nothing yet).
+The node resumes from there. For a file already collected it is the full size.
+
+### `PUT /sessions/{session_id}/files/{filename}`
+
+One chunk (the iOS node uses 8 MiB; at most 64 MiB per request):
+
+```
+PUT http://<hub>:<node_port>/sessions/20261128-140322/files/test-shot_iphone17_01.mov
+Content-Range: bytes 41943040-50331647/61234567
+Content-Length: 8388608
+
+<bytes 41943040..50331647 of the file>
+```
+
+- The hub appends the chunk at `start` only if `start` equals its committed bytes, writes it to
+  `<filename>.part` in the session folder and fsyncs it before answering. `end` is inclusive;
+  the body must be exactly `end - start + 1` bytes, and `end < total`.
+- `204 No Content`: the chunk is committed. The response carries the new `X-Committed-Bytes`.
+- After its last chunk the node sends `file.complete {session_id, filename, bytes, sha256}` on
+  the WebSocket. The hub checks `bytes` against the `.part` size and `sha256` against its
+  content, then renames `.part` to `<filename>`. A mismatch deletes the `.part` (event
+  `file.verify_failed`); the next `collect_files` uploads it again from 0.
+- A 0-byte file has no chunks: the node sends `file.complete` with `bytes: 0` straight away.
+
+| Status | When |
+| --- | --- |
+| `200 OK` | HEAD: known file, with `X-Committed-Bytes` |
+| `204 No Content` | PUT: chunk committed, with the new `X-Committed-Bytes` |
+| `400 Bad Request` | PUT: `Content-Range` missing or malformed, the body length doesn't match it, or the client disconnected mid-body |
+| `404 Not Found` | Unknown session, or a filename the hub did not assign in that session |
+| `409 Conflict` | PUT: `start` is not the committed byte count, `total` differs from the file's first chunk, or the file is already collected. Carries `X-Committed-Bytes`; the node re-HEADs and continues from there |
+| `413 Content Too Large` | PUT: chunk over 64 MiB |
+| `507 Insufficient Storage` | PUT: the hub could not write the chunk (e.g. disk full); nothing of it is committed. Carries `X-Committed-Bytes` |
+
+Rejected requests are logged by the hub. The hub never deletes a verified file and the phone
+never deletes its copy. Uploads only run while the iOS app is in the foreground and not
+recording.

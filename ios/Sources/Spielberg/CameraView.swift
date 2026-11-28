@@ -123,6 +123,10 @@ struct CameraView: View {
             }
             .accessibilityLabel("Edit device label \(hub.label)")
         }
+        if let upload = hub.uploadStatus {
+            Text(upload)
+                .foregroundStyle(.cyan)
+        }
         if let error = hub.identityError {
             Text(error)
                 .foregroundStyle(.red)

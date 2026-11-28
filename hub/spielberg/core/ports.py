@@ -50,6 +50,13 @@ class Storage(Protocol):
         """Replace clips.csv atomically: a header row, then one row per clip."""
         ...
 
+    def finish_file(self, session_dir: str, filename: str, nbytes: int, sha256: str) -> str | None:
+        """Verify an uploaded clip (Story 1.7): <filename>.part must have exactly nbytes bytes and
+        that SHA-256 (lower-case hex). On success rename it to <filename> and return None. On a
+        mismatch delete the .part (a retry starts from 0) and return the reason. Never deletes
+        a verified <filename>."""
+        ...
+
 
 class Cancellable(Protocol):
     def cancel(self) -> None: ...

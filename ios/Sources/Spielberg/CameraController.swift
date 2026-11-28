@@ -103,6 +103,7 @@ final class CameraController: NSObject, ObservableObject, @unchecked Sendable {
     private var stopReasonInterrupted = false
     private var active: ActiveRecording?
     private var hubConnected = false
+    private var uploading = false
     /// Debounced report of a local zoom change (zoom-stop tap or pinch) to the hub.
     private var localZoomReport: DispatchWorkItem?
     private static let localZoomDebounce: TimeInterval = 0.5
@@ -363,8 +364,14 @@ final class CameraController: NSObject, ObservableObject, @unchecked Sendable {
         updateIdleTimer()
     }
 
+    /// Clip uploads are running: the screen stays awake too (AD-13: foreground only) (main queue).
+    func setUploading(_ uploading: Bool) {
+        self.uploading = uploading
+        updateIdleTimer()
+    }
+
     private func updateIdleTimer() {
-        UIApplication.shared.isIdleTimerDisabled = hubConnected || recordingState != .idle
+        UIApplication.shared.isIdleTimerDisabled = hubConnected || uploading || recordingState != .idle
     }
 
     // MARK: Hub commands (called on main, completions on main)

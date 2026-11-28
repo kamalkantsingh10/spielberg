@@ -25,6 +25,9 @@ command_timeout_s = 10
 
 # Seconds get_snapshot waits for a phone to upload its JPEG before reporting DEVICE_OFFLINE.
 snapshot_timeout_s = 5
+
+# After end_session, collect every clip into the session folder by itself (collect_files retries).
+auto_collect = true
 """
 
 
@@ -35,6 +38,7 @@ class HubConfig:
     default_session_dir: Path = Path("~/Videos/spielberg").expanduser()
     command_timeout_s: float = 10.0
     snapshot_timeout_s: float = 5.0
+    auto_collect: bool = True
     path: Path | None = None
 
 
@@ -62,12 +66,16 @@ def load_config(path: Path | None = None) -> HubConfig:
         raise ValueError(f"{path}: default_session_dir must be a string")
     timeout = _seconds(data.get("command_timeout_s", defaults.command_timeout_s), path, "command_timeout_s")
     snapshot_timeout = _seconds(data.get("snapshot_timeout_s", defaults.snapshot_timeout_s), path, "snapshot_timeout_s")
+    auto_collect = data.get("auto_collect", defaults.auto_collect)
+    if not isinstance(auto_collect, bool):
+        raise ValueError(f"{path}: auto_collect must be true or false")
     return HubConfig(
         node_port=node_port,
         mcp_port=mcp_port,
         default_session_dir=Path(session_dir).expanduser(),
         command_timeout_s=timeout,
         snapshot_timeout_s=snapshot_timeout,
+        auto_collect=auto_collect,
         path=path,
     )
 

@@ -49,6 +49,21 @@ class FakeStorage:
         assert all(list(r) == columns for r in rows)
         self.csv.append(rows)
 
+    # Clip uploads: tests put what "arrived" over HTTP into `uploaded` (filename -> bytes).
+    uploaded: dict
+
+    def finish_file(self, session_dir, filename, nbytes, sha256):
+        import hashlib
+        data = self.__dict__.setdefault("uploaded", {}).get(filename)
+        if data is None or len(data) != nbytes:
+            self.uploaded.pop(filename, None)
+            return f"size mismatch for {filename}"
+        if hashlib.sha256(data).hexdigest() != sha256:
+            self.uploaded.pop(filename)
+            return "sha256 mismatch"
+        self.__dict__.setdefault("collected", []).append(f"{session_dir}/{filename}")
+        return None
+
 
 class FakeLink:
     """Answers through FakeCamera, delivering its part events to the registry like the socket would."""
@@ -166,11 +181,12 @@ def test_happy_path(env):
     assert svc.status()["devices"][0]["recording"] is None
 
     ended = run(svc.end_session())
-    assert ended["state"] == "ended" and ended["not_stopped"] == []
+    assert ended["state"] == "collecting" and ended["not_stopped"] == []
+    assert ended["collect"] == [{"device": "iphone17", "ok": True, "files": ["shot_iphone17_01.mov"]}]
 
     m = storage.manifests[-1]
-    assert m["state"] == "ended"
-    assert [h["state"] for h in m["state_history"]] == ["armed", "recording", "ended"]
+    assert m["state"] == "collecting"
+    assert [h["state"] for h in m["state_history"]] == ["armed", "recording", "ended", "collecting"]
     assert m["devices"][NODE]["configured"]["codec"] == "hevc"
     [seg] = m["segments"]
     assert seg["index"] == 1 and seg["end_hub_ns"] > seg["start_hub_ns"]
@@ -247,7 +263,7 @@ def test_cancel_from_armed(env):
     connect()
     run(svc.create_session("/v"))
     ended = run(svc.end_session())
-    assert ended["state"] == "ended" and ended["results"] == []
+    assert ended["state"] == "done" and ended["results"] == []  # cancelled: nothing to collect
     assert storage.manifests[-1]["segments"] == []
 
 
@@ -305,9 +321,11 @@ def test_part_started_after_session_ended_is_stopped(env):
     run(svc.start_recording(None, "shot"))
     sid = svc.session.session_id
     run(svc.end_session())
+    mark = len(svc.test_scheduler.timers)
     conn.on_frame({"v": "1.0", "type": "part.started", "id": "p", "session_id": sid, "segment_index": 1,
                    "part": 2, "filename": "shot_iphone17_01_p2.mov"})
-    run(svc.test_scheduler.timers[-1].fn())
+    for timer in svc.test_scheduler.timers[mark:]:  # the stray stop, and the late part's collect.request
+        run(timer.fn())
     assert [e.data["session_id"] for e in events.since(0) if e.type == "record.stray_stop"] == [sid]
 
 

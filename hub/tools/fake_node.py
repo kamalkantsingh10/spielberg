@@ -8,19 +8,29 @@
     uv run python tools/fake_node.py --refuse record.start   # answer that command with an error
     uv run python tools/fake_node.py --silent record.start   # never answer it (hub times out)
     uv run python tools/fake_node.py --silent snapshot.upload   # reply to snapshot.request, never PUT
+    uv run python tools/fake_node.py --bad-hash 1        # first upload reports a wrong sha256
+    uv run python tools/fake_node.py --stop-upload-after 2   # first upload stops after 2 chunks
+    uv run python tools/fake_node.py --missing           # every requested file is "missing on the phone"
 
 After the handshake it answers camera.configure (format, zoom, locks; reply applied {...}),
 record.start and record.stop like a phone (part.started / part.ended, using the exact file name
 the hub sends in record.start). Format changes while recording get INVALID_STATE. A
 snapshot.request is answered with reply {ok}, then a tiny 16x9 JPEG is PUT to
 /snapshots/{request_id} on the hub's node port.
+
+Each record.start creates a fake clip (random bytes, --clip-bytes) under that exact name. A
+collect.request is answered with reply {ok}, then the files are uploaded one at a time like the
+phone: HEAD for the committed bytes, PUT chunks with Content-Range (--chunk-bytes), then
+file.complete {bytes, sha256}; file.failed if the file is missing. Uploads pause while recording.
 """
 
 from __future__ import annotations
 
 import argparse
 import asyncio
+import hashlib
 import json
+import os
 import sys
 import time
 import urllib.error
@@ -56,6 +66,56 @@ def put_snapshot(base_url: str, request_id: str, body: bytes = TINY_JPEG,
         return exc.code
     except (urllib.error.URLError, OSError):
         return -1
+
+
+def _http(method: str, url: str, body: bytes | None = None,
+          headers: dict[str, str] | None = None) -> tuple[int, dict[str, str]]:
+    """One blocking HTTP request: (status, headers); status -1 if the request itself failed."""
+    req = urllib.request.Request(url, data=body, method=method, headers=headers or {})
+    try:
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            return resp.status, {k.lower(): v for k, v in resp.headers.items()}
+    except urllib.error.HTTPError as exc:
+        return exc.code, {k.lower(): v for k, v in exc.headers.items()}
+    except (urllib.error.URLError, OSError):
+        return -1, {}
+
+
+def head_committed(url: str) -> int | None:
+    """HEAD a clip upload URL: the hub's committed bytes, or None (404 / failure)."""
+    status, headers = _http("HEAD", url)
+    return int(headers["x-committed-bytes"]) if status == 200 else None
+
+
+def upload_file(url: str, data: bytes, chunk_bytes: int, paused: Any = lambda: False,
+                stop_after: int | None = None, log: list[tuple[str, int, int]] | None = None) -> str:
+    """Resumable upload as in protocol/http.md (blocking; run it in a thread). Returns "ok",
+    "stopped" (after stop_after chunks), "missing" (404) or "http <status>"."""
+    committed = head_committed(url)
+    if committed is None:
+        return "missing"
+    sent = 0
+    while committed < len(data):
+        while paused():  # never upload while recording
+            time.sleep(0.02)
+        if stop_after is not None and sent >= stop_after:
+            return "stopped"
+        end = min(committed + chunk_bytes, len(data)) - 1
+        status, headers = _http("PUT", url, data[committed:end + 1],
+                                {"Content-Range": f"bytes {committed}-{end}/{len(data)}"})
+        if log is not None:
+            log.append(("PUT", committed, status))
+        if status == 204:
+            committed = int(headers["x-committed-bytes"])
+            sent += 1
+        elif status == 409:
+            again = head_committed(url)  # re-HEAD and continue from there
+            if again is None:
+                return "missing"
+            committed = again
+        else:
+            return f"http {status}"
+    return "ok"
 
 
 def hello(node_id: str, label: str, v: str = "1.0") -> dict[str, Any]:
@@ -106,14 +166,24 @@ def _error(msg_id: str, code: str, message: str) -> dict[str, Any]:
 class FakeCamera:
     """Answers hub commands the way the iOS node does. Holds only what it records right now."""
 
-    BYTES_PER_S = 6_000_000  # ~50 Mbit/s, roughly 4K HEVC
-
-    def __init__(self, label: str, refuse: set[str] | None = None, silent: set[str] | None = None) -> None:
+    def __init__(self, label: str, refuse: set[str] | None = None, silent: set[str] | None = None,
+                 clip_bytes: int = 200_000, chunk_bytes: int = 64 * 1024, bad_hash: int = 0,
+                 stop_upload_after: int | None = None, missing: bool = False) -> None:
         self.label = label
         self.refuse = refuse or set()
         self.silent = silent or set()
         self.recording: dict[str, Any] | None = None
-        self.files: set[tuple[str, str]] = set()  # (session_id, filename): the per-session folders
+        # (session_id, filename) -> the fake clip's bytes: the per-session folders. Never deleted.
+        self.files: dict[tuple[str, str], bytes] = {}
+        self.clip_bytes = clip_bytes
+        self.chunk_bytes = chunk_bytes
+        self.bad_hash = bad_hash  # this many uploads report a wrong sha256
+        self.stop_upload_after = stop_upload_after  # the first upload stops after this many chunks
+        self.missing = missing  # every requested file is missing
+        self.collect_requests: list[dict[str, Any]] = []
+        self.upload_log: list[tuple[str, int, int]] = []  # (method, start, status)
+        self.upload_results: list[tuple[str, str]] = []  # (filename, result)
+        self.paused_seen = False  # an upload waited for a recording to stop
         self.configured: dict[str, Any] | None = None
         self.zoom = 1.0
         self.locks: dict[str, bool] = {}
@@ -166,7 +236,7 @@ class FakeCamera:
             seg, part, name = msg["segment_index"], 1, msg["filename"]
             if (msg["session_id"], name) in self.files:
                 return [_error(mid, "INVALID_STATE", f"{name} already exists")]
-            self.files.add((msg["session_id"], name))
+            self.files[(msg["session_id"], name)] = os.urandom(self.clip_bytes)
             start = time.monotonic_ns()
             self.recording = {"session_id": msg["session_id"], "segment_index": seg, "part": part,
                               "filename": name, "start_device_ns": start}
@@ -180,12 +250,15 @@ class FakeCamera:
             # A different session_id is an orphan (hub restart / new session): stopped anyway.
             self.recording = None
             end = time.monotonic_ns()
-            nbytes = int((end - r["start_device_ns"]) / 1e9 * self.BYTES_PER_S)
+            nbytes = len(self.files.get((r["session_id"], r["filename"]), b""))
             ended = _frame("part.ended", session_id=r["session_id"], segment_index=r["segment_index"],
                            part=r["part"], filename=r["filename"], end_device_ns=end, bytes=nbytes)
             return [ended, _frame("reply", ok=True) | {"id": mid}]
         if mtype == "snapshot.request":
             self.snapshots.append(msg["request_id"])
+            return [_frame("reply", ok=True) | {"id": mid}]
+        if mtype == "collect.request":
+            self.collect_requests.append(msg)
             return [_frame("reply", ok=True) | {"id": mid}]
         return []  # unknown frames are ignored, like the phone
 
@@ -202,6 +275,51 @@ async def serve_commands(ws: Any, camera: FakeCamera, http_base: str | None = No
         host, port = ws.remote_address[:2]
         http_base = f"http://[{host}]:{port}" if ":" in host else f"http://{host}:{port}"
     uploads: set[asyncio.Task[None]] = set()
+    queue_lock = asyncio.Lock()  # one file at a time, like the phone
+    in_flight: set[tuple[str, str]] = set()
+
+    def paused() -> bool:
+        if camera.recording is not None:
+            camera.paused_seen = True
+            return True
+        return False
+
+    async def collect(session_id: str, filename: str) -> None:
+        key = (session_id, filename)
+        if key in in_flight:
+            return  # a repeated request for a file already uploading is harmless
+        in_flight.add(key)
+        try:
+            async with queue_lock:
+                data = None if camera.missing else camera.files.get(key)
+                url = f"{http_base}/sessions/{session_id}/files/{filename}"
+                if data is None:
+                    result = "missing"
+                else:
+                    stop_after, camera.stop_upload_after = camera.stop_upload_after, None
+                    result = await asyncio.to_thread(upload_file, url, data, camera.chunk_bytes, paused,
+                                                     stop_after, camera.upload_log)
+                camera.upload_results.append((filename, result))
+                print("-> upload", filename, result)
+                if result == "ok":
+                    assert data is not None
+                    digest = hashlib.sha256(data).hexdigest()
+                    if camera.bad_hash > 0:
+                        camera.bad_hash -= 1
+                        digest = hashlib.sha256(b"not " + data).hexdigest()
+                    frame = _frame("file.complete", session_id=session_id, filename=filename,
+                                   bytes=len(data), sha256=digest)
+                elif result == "stopped":
+                    return  # interrupted mid-upload: nothing to report, the hub stays pending
+                else:
+                    reason = "missing on the phone" if result == "missing" else f"upload gave up: {result}"
+                    frame = _frame("file.failed", session_id=session_id, filename=filename, reason=reason)
+                try:
+                    await ws.send(json.dumps(frame))
+                except ConnectionClosed:
+                    pass
+        finally:
+            in_flight.discard(key)
 
     async def upload(request_id: str) -> None:
         status = await asyncio.to_thread(put_snapshot, http_base, request_id)
@@ -220,6 +338,11 @@ async def serve_commands(ws: Any, camera: FakeCamera, http_base: str | None = No
                 task = asyncio.create_task(upload(msg["request_id"]))
                 uploads.add(task)
                 task.add_done_callback(uploads.discard)
+            if msg.get("type") == "collect.request" and answers and answers[0]["type"] == "reply":
+                for f in msg["files"]:
+                    task = asyncio.create_task(collect(msg["session_id"], f["filename"]))
+                    uploads.add(task)
+                    task.add_done_callback(uploads.discard)
     except ConnectionClosed:
         pass
 
@@ -271,7 +394,9 @@ async def run(args: argparse.Namespace, url: str) -> int:
         if args.once:
             return 0
         print("staying connected, answering commands; Ctrl-C to disconnect")
-        camera = FakeCamera(args.label, refuse=set(args.refuse), silent=set(args.silent))
+        camera = FakeCamera(args.label, refuse=set(args.refuse), silent=set(args.silent),
+                            clip_bytes=args.clip_bytes, chunk_bytes=args.chunk_bytes, bad_hash=args.bad_hash,
+                            stop_upload_after=args.stop_upload_after, missing=args.missing)
         try:
             await serve_commands(ws, camera)
         except asyncio.CancelledError:
@@ -288,6 +413,11 @@ def main() -> None:
     p.add_argument("--once", action="store_true", help="disconnect after the handshake")
     p.add_argument("--refuse", action="append", default=[], metavar="TYPE", help="answer this command with an error")
     p.add_argument("--silent", action="append", default=[], metavar="TYPE", help="never answer this command")
+    p.add_argument("--clip-bytes", type=int, default=3_000_000, help="size of each fake clip")
+    p.add_argument("--chunk-bytes", type=int, default=1024 * 1024, help="upload chunk size")
+    p.add_argument("--bad-hash", type=int, default=0, metavar="N", help="the first N uploads report a wrong sha256")
+    p.add_argument("--stop-upload-after", type=int, metavar="CHUNKS", help="the first upload stops after this many chunks")
+    p.add_argument("--missing", action="store_true", help="every requested file is missing on the phone")
     bad = p.add_mutually_exclusive_group()
     bad.add_argument("--bad-major", action="store_true", help="send hello with v 2.0")
     bad.add_argument("--bad-frame", action="store_true", help="send a non-JSON first frame")
