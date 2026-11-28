@@ -57,6 +57,15 @@
           },
           "hub_ns": {
             "$ref": "#/$defs/hub_ns"
+          },
+          "actor": {
+            "enum": [
+              "keypad",
+              "agent",
+              "hub",
+              "monitor"
+            ],
+            "description": "Who caused the change: the keypad, the agent (MCP), the monitor page (confirming a keypad stop) or the hub itself (collection). Optional; absent in older manifests."
           }
         }
       }

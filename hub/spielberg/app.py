@@ -131,6 +131,7 @@ class Hub:
             screen_unavailable=screen_reason,
             keypad_actions=self.config.keypad.actions,
             keypad_wait_s=self.config.command_timeout_s,
+            stop_confirm_s=self.config.keypad.stop_confirm_s,
         )
         if self.keypad is None:
             self.sessions.keypad["detail"] = keypad_detail

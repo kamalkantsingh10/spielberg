@@ -5,10 +5,11 @@
 #
 # Every action is an F13-F18 key, which no app uses, so a keystroke that ever escapes the hub's
 # evdev grab is harmless. The hub maps them in hub.toml [keypad.map]:
-#   key 1      F13 -> primary      start / pause / resume
-#   key 2      F14 -> key2         action from [keypad.actions] (proposal: screen toggle)
-#   key 3      F15 -> key3         action from [keypad.actions] (proposal: marker)
-#   knob press F16 -> knob_press   single press: logged only; double press (400 ms) -> end
+# and gives each button its action in [keypad.actions] (defaults, Kamal 2026-11-28):
+#   key 1      F13 -> primary      start (resume when paused)
+#   key 2      F14 -> key2         pause / resume
+#   key 3      F15 -> key3         stop (asks for confirmation: key 3 again or the monitor)
+#   knob press F16 -> knob_press   screen recording on / off; a double press (700 ms) -> end: logged only
 #   knob ccw   F17 -> knob_left    logged only, bursts coalesced
 #   knob cw    F18 -> knob_right   logged only, bursts coalesced
 #

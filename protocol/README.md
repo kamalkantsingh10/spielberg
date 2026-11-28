@@ -185,9 +185,12 @@ one is still collecting; file and part events route to their own session by `ses
 
 ## Session folder
 
-`<folder>/<session_id>/` is flat: `manifest.json`, `clips.csv` and the clip files (plus
-`<filename>.part` only while a file is in flight). `manifest.json` and `clips.csv` are rewritten
-atomically (temp file + rename) after every change. `clips.csv` has one row per clip file:
+`<folder>/<session_id>/` is flat: `manifest.json`, `clips.csv`, `timeline.txt` and the clip
+files (plus `<filename>.part` only while a file is in flight). `manifest.json`, `clips.csv` and
+`timeline.txt` are rewritten atomically (temp file + rename) after every change.
+`timeline.txt` is for people, not parsers: one line per event in local `HH:MM:SS` with who did
+it (hub/README.md, "Session folder"). `state_history` entries in the manifest may carry an
+optional `actor` (`keypad`, `agent`, `monitor`, `hub`). `clips.csv` has one row per clip file:
 `name,camera,file,start_wall,end_wall,duration_s,start_hub_ns,end_hub_ns,collected` (the end
 fields are empty while it is recording; `collected` is `yes` or `no`).
 

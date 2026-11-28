@@ -15,8 +15,11 @@ returns one result per device, `{device, ok}` or `{device, error}` (AD-1). Calls
 state raise INVALID_STATE. Session commands queue on one lock, so they never interleave.
 
 The keypad (Stories 2.2/2.3, AD-2) reaches the session through `on_keypad`, on the same lock:
-key 1 starts / pauses / resumes, a double knob press ends, key2/key3 do their hub.toml action
-(screen toggle, marker). A keypad pause sets `user_hold`: until a keypad resume, the agent's
+every button does its hub.toml [keypad.actions] action (start, pause, end, screen, marker or
+none; default key1 start, key2 pause/resume, key3 stop, knob press screen). Stop asks first: the
+first press only requests it (stop_pending, stop_confirm_s); a second stop press or the
+monitor's confirm ends the session, the deadline, a start/pause press or the monitor's cancel
+drops it. A keypad pause sets `user_hold`: until a keypad resume, the agent's
 start_recording fails with USER_PAUSED. The screen is a keypad-only pseudo-device (label
 `screen`) reached through the ScreenRecorder port: it records `screen_<NN>.mp4` straight into
 the session folder while the session is recording and `screen_on` is set.
@@ -33,7 +36,7 @@ import copy
 import re
 from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass, field
-from datetime import timedelta
+from datetime import datetime, timedelta
 from typing import Any, TypeVar
 
 from . import events as ev
@@ -55,6 +58,7 @@ from .ports import (
 )
 from .registry import ENVELOPE_KEYS, Device, DeviceRegistry
 from .session_state import SessionStateMachine, State, Trigger
+from .timeline import format_timeline
 
 MANIFEST_VERSION = "1.0"
 DEFAULT_PLANNED_DURATION_S = 4 * 3600
@@ -79,7 +83,14 @@ _SPLIT_SUFFIX = re.compile(r"_p[0-9]+$")
 SCREEN = "screen"
 KEYPAD_CLIP_NAME = "shoot"  # clip name of a keypad-started session
 KEYPAD_MARKER_TEXT = "keypad"
-DEFAULT_KEYPAD_ACTIONS = {"key2": "screen", "key3": "marker"}
+# Every button -> start | pause | end | screen | marker | none (Kamal's mapping, 2026-11-28).
+KEYPAD_ACTIONS = ("start", "pause", "end", "screen", "marker", "none")
+DEFAULT_KEYPAD_ACTIONS = {"primary": "start", "key2": "pause", "key3": "end", "knob_press": "screen",
+                          "end": "none", "knob_left": "none", "knob_right": "none"}
+# How a keypad action reads in the timeline ("by keypad (stop key)").
+KEY_NAMES = {"start": "start key", "pause": "pause key", "end": "stop key", "screen": "screen key",
+             "marker": "marker key"}
+DEFAULT_STOP_CONFIRM_S = 5.0
 PRIORITY_KEYPAD = 0  # the keypad always wins (AD-2): ahead of every waiting agent call
 PRIORITY_AGENT = 1
 # session.status (informational, hub -> node): how long the background send waits for a reply.
@@ -244,6 +255,10 @@ class Session:
     # Auto-stops interrupted by a pause: node_id -> (remaining s, name, duration_s).
     resume_auto_stop: dict[str, tuple[float, str, float]] = field(default_factory=dict)
     screen_clips: int = 0  # NN of the last screen_<NN> clip
+    # For timeline.txt (not in the manifest): the creation wall time (full precision) and the
+    # event-log seq just before session.created (the session's events all come after it).
+    created_wall: datetime | None = None
+    first_seq: int = 0
 
     def csv_rows(self) -> list[dict[str, str]]:
         return [p.csv_row() for seg in self.segments for p in seg.parts]
@@ -325,6 +340,7 @@ class SessionService:
         screen_unavailable: str | None = None,
         keypad_actions: dict[str, str] | None = None,
         keypad_wait_s: float = 10.0,
+        stop_confirm_s: float = DEFAULT_STOP_CONFIRM_S,
     ) -> None:
         self._clock = clock
         self._wall = wall
@@ -362,9 +378,17 @@ class SessionService:
         # the pad's connection (from KeypadConnection; "disconnected" until it shows up).
         self._keypad_actions = dict(DEFAULT_KEYPAD_ACTIONS if keypad_actions is None else keypad_actions)
         self._keypad_wait_s = keypad_wait_s
+        # Stop confirmation: {session_id, deadline_hub_ns, token} while a stop press waits for its
+        # confirmation (0 s: a stop press ends at once). `_keypad_key` is the key whose action
+        # runs now (for the actor detail in events and the timeline).
+        self._stop_confirm_s = stop_confirm_s
+        self.stop_pending: dict[str, Any] | None = None
+        self._stop_token = 0
+        self._keypad_key: str | None = None
         self.keypad: dict[str, Any] = {"connected": False, "detail": "waiting for the keypad", "hub_ns": None}
         registry.set_node_event_sink(self.on_node_event)
         registry.set_node_ready_sink(self.on_node_ready)
+        registry.add_node_disconnect_sink(self._refresh_timelines)
 
     # --- MCP-facing operations --------------------------------------------------------------
 
@@ -399,12 +423,14 @@ class SessionService:
             created_at=now.isoformat(timespec="seconds"),
             created_hub_ns=self._clock.monotonic_ns(),
             planned_duration_s=planned_duration_s,
+            created_wall=now,
+            first_seq=self._events.last_seq,
         )
         self.session = s
         self.sessions[session_id] = s
         self._events.append(ev.SESSION_CREATED, session_id=session_id, path=path, planned_duration_s=planned_duration_s,
                             by="keypad" if trigger is Trigger.KEYPAD_START else "agent")
-        self._transition(s, trigger)
+        self._transition(s, trigger, "keypad" if trigger is Trigger.KEYPAD_START else "agent")
         if s.state is State.RECORDING:
             s.segments.append(Segment(index=1, start_hub_ns=self._clock.monotonic_ns()))
         cameras = self._registry.connected()
@@ -420,7 +446,7 @@ class SessionService:
             if result.get("ok"):
                 s.devices[device.node_id].configured = fmt
                 self._settings_changed(device, "hub", dict(fmt), self._clock.monotonic_ns(),
-                                       self._wall.local_now().isoformat(timespec="milliseconds"))
+                                       self._wall.local_now().isoformat(timespec="milliseconds"), actor="hub")
             return result
 
         results = await _each(cameras, configure)
@@ -468,7 +494,7 @@ class SessionService:
 
     def _begin_recording(self, s: Session, trigger: Trigger) -> None:
         """armed -> recording (agent start or keypad start): segment 1 opens."""
-        self._transition(s, trigger)
+        self._transition(s, trigger, "keypad" if trigger is Trigger.KEYPAD_START else "agent")
         s.segments.append(Segment(index=len(s.segments) + 1, start_hub_ns=self._clock.monotonic_ns()))
         self._save(s)
 
@@ -573,20 +599,20 @@ class SessionService:
         results = await _each(targets, stop)
         return {"state": state, "results": results, "live": self._live_labels(s) if s else []}
 
-    def add_marker(self, text: str) -> dict[str, Any]:
+    def add_marker(self, text: str, actor: str = "agent") -> dict[str, Any]:
         s = self._active()
         if s.state not in (State.RECORDING, State.PAUSED):
             raise HubError(INVALID_STATE,
                            f"add_marker is only allowed while recording or paused (state {s.state.value})")
         marker = {"text": text, "hub_ns": self._clock.monotonic_ns()}
         s.markers.append(marker)
-        self._events.append(ev.MARKER_ADDED, session_id=s.session_id, **marker)
+        self._events.append(ev.MARKER_ADDED, session_id=s.session_id, **marker, actor=actor)
         self._save(s)
         return {"marker": dict(marker), "markers": len(s.markers)}
 
     async def end_session(self) -> dict[str, Any]:
         async with self._exclusive("end_session"):
-            return await self._end_session()
+            return await self._end_session("agent")
 
     async def _stop_live(self, s: Session, reason: str) -> tuple[list[dict[str, Any]], list[str]]:
         """record.stop to every live camera; then the live set is empty (a camera whose stop
@@ -611,7 +637,7 @@ class SessionService:
             self._events.append(ev.LIVE_SET, session_id=s.session_id, live=[], change="cleared", reason=reason)
         return results, not_stopped
 
-    async def _end_session(self) -> dict[str, Any]:
+    async def _end_session(self, actor: str) -> dict[str, Any]:
         s = self._active()
         if s.state not in (State.ARMED, State.RECORDING, State.PAUSED):
             raise HubError(INVALID_STATE, f"end_session is not allowed in state {s.state.value}")
@@ -619,18 +645,20 @@ class SessionService:
         (results, not_stopped), _ = await asyncio.gather(self._stop_live(s, "end_session"),
                                                          self._screen_stop(s, "end_session"))
         still_live = [s.devices[n].label for n in not_stopped]
+        if self.stop_pending is not None and self.stop_pending["session_id"] == s.session_id:
+            self._cancel_stop(f"ended by {actor}")
         s.user_hold = False
         s.resume_live.clear()
         s.pending_restart.clear()
         s.resume_auto_stop.clear()
-        self._transition(s, Trigger.END)
+        self._transition(s, Trigger.END, actor)
         if s.segment is not None and s.segment.end_hub_ns is None:
             s.segment.end_hub_ns = self._clock.monotonic_ns()
         self._save(s)
         collect: list[dict[str, Any]] = []
         if not s.pending():
             # Cancelled / nothing recorded / only the screen (already in the folder): done.
-            self._transition(s, Trigger.COLLECTED)
+            self._transition(s, Trigger.COLLECTED, "hub")
             self._save(s)
         elif self._auto_collect:
             collect = await self._start_collection(s, "auto_collect")
@@ -674,19 +702,27 @@ class SessionService:
                             session_id=s.session_id if s is not None else None, **extra)
 
     def _keypad_button_action(self, button: str) -> str:
-        if button == "primary":
-            return "primary"
-        if button == "end":
-            return "end"
         return self._keypad_actions.get(button, "none")
 
     async def _keypad_action(self, press: KeyPress) -> tuple[str, dict[str, Any]]:
         """Do what the press means now. Returns (action taken or 'ignored: <reason>', details).
         Lock held."""
         action = self._keypad_button_action(press.button)
+        self._expire_stop()
+        if self.stop_pending is not None and action in ("start", "pause"):
+            # A stop is waiting: start / pause only cancel it (their own action is not applied).
+            self._cancel_stop(f"{KEY_NAMES[action]} pressed")
+            return "stop cancelled", {}
+        self._keypad_key = KEY_NAMES.get(action)
+        try:
+            return await self._keypad_do(action)
+        finally:
+            self._keypad_key = None
+
+    async def _keypad_do(self, action: str) -> tuple[str, dict[str, Any]]:
         s = self.session
         state = s.state if s is not None and s.state in OPEN_STATES else State.IDLE
-        if action == "primary":
+        if action == "start":
             if state is State.IDLE:
                 s, configure = await self._create(None, DEFAULT_PLANNED_DURATION_S, Trigger.KEYPAD_START)
                 results = await self._start_devices(s, [(d.label, d, KEYPAD_CLIP_NAME) for d in self._registry.connected()])
@@ -703,23 +739,109 @@ class SessionService:
                 await self._screen_start(s, "keypad start")
                 self._save(s)
                 return "start", {"results": results, "live": self._live_labels(s)}
+            if state is State.PAUSED:
+                return "resume", await self._resume(s)
+            return "ignored: already recording", {}
+        if action == "pause":
+            assert s is not None or state is State.IDLE
             if state is State.RECORDING:
                 return "pause", await self._pause(s)
             if state is State.PAUSED:
                 return "resume", await self._resume(s)
+            return f"ignored: nothing recording (state {state.value})", {}
         if action == "end":
-            if state in (State.ARMED, State.RECORDING, State.PAUSED):
-                out = await self._end_session()
-                return "end", {"results": out["results"], "not_stopped": out["not_stopped"],
-                               "collect": out["collect"], "state": out["state"]}
-            return "ignored: no open session", {}
+            if state not in (State.ARMED, State.RECORDING, State.PAUSED):
+                return "ignored: no open session", {}
+            assert s is not None
+            if self.stop_pending is None and self._stop_confirm_s > 0:
+                return "stop requested", self._request_stop(s)
+            if self.stop_pending is not None:
+                self._keypad_key = "stop key, confirmed"
+                self._events.append(ev.KEYPAD_STOP_CONFIRMED, session_id=s.session_id, by="keypad")
+            self.stop_pending = None
+            out = await self._end_session("keypad")
+            return "end", {"results": out["results"], "not_stopped": out["not_stopped"],
+                           "collect": out["collect"], "state": out["state"]}
         if action == "screen":
             return await self._toggle_screen()
         if action == "marker":
             if state in (State.RECORDING, State.PAUSED):
-                return "marker", self.add_marker(KEYPAD_MARKER_TEXT)
+                return "marker", self.add_marker(KEYPAD_MARKER_TEXT, actor="keypad")
             return f"ignored: markers need a recording or paused session (state {state.value})", {}
         return "ignored: no action", {}
+
+    # --- stop confirmation ---------------------------------------------------------------------
+
+    def _request_stop(self, s: Session) -> dict[str, Any]:
+        """First stop press: wait stop_confirm_s for a confirmation. Lock held."""
+        self._stop_token += 1
+        token = self._stop_token
+        deadline = self._clock.monotonic_ns() + int(self._stop_confirm_s * 1e9)
+        self.stop_pending = {"session_id": s.session_id, "deadline_hub_ns": deadline, "token": token}
+        self._events.append(ev.KEYPAD_STOP_REQUESTED, session_id=s.session_id, deadline_hub_ns=deadline,
+                            confirm_s=self._stop_confirm_s)
+        if self._scheduler is not None:
+            async def lapse() -> None:
+                async with self._exclusive("stop_timeout", PRIORITY_KEYPAD):
+                    p = self.stop_pending
+                    if p is not None and p["token"] == token:
+                        self._cancel_stop("timeout")
+
+            self._scheduler.call_later(self._stop_confirm_s, lapse)
+        return {"deadline_hub_ns": deadline, "confirm_s": self._stop_confirm_s}
+
+    def _cancel_stop(self, reason: str) -> None:
+        p, self.stop_pending = self.stop_pending, None
+        if p is not None:
+            self._events.append(ev.KEYPAD_STOP_CANCELLED, session_id=p["session_id"], reason=reason)
+            s = self.sessions.get(p["session_id"])
+            if s is not None:
+                self._save(s)  # the timeline line
+
+    def _expire_stop(self) -> None:
+        """A pending stop past its deadline (its timer may not have run yet) is cancelled; one
+        whose session is no longer open is dropped."""
+        p = self.stop_pending
+        if p is None:
+            return
+        s = self.sessions.get(p["session_id"])
+        if s is None or s is not self.session or s.state not in (State.ARMED, State.RECORDING, State.PAUSED):
+            self._cancel_stop("session not open")
+        elif self._clock.monotonic_ns() > p["deadline_hub_ns"]:
+            self._cancel_stop("timeout")
+
+    def stop_pending_status(self) -> dict[str, Any] | None:
+        p = self.stop_pending
+        if p is None:
+            return None
+        left = max(0.0, (p["deadline_hub_ns"] - self._clock.monotonic_ns()) / 1e9)
+        return {"session_id": p["session_id"], "deadline_hub_ns": p["deadline_hub_ns"], "seconds_left": round(left, 1)}
+
+    async def confirm_stop(self) -> dict[str, Any]:
+        """The monitor's Confirm: end the session a stop press asked to end. INVALID_STATE if no
+        stop is pending (or it lapsed)."""
+        async with self._exclusive("confirm_stop", PRIORITY_KEYPAD):
+            self._expire_stop()
+            p = self.stop_pending
+            if p is None:
+                raise HubError(INVALID_STATE, "no stop is waiting for confirmation")
+            self.stop_pending = None
+            self._events.append(ev.KEYPAD_STOP_CONFIRMED, session_id=p["session_id"], by="monitor")
+            self._keypad_key = "confirmed"
+            try:
+                out = await self._end_session("monitor")
+            finally:
+                self._keypad_key = None
+            return {"session_id": out["session_id"], "state": out["state"], "not_stopped": out["not_stopped"]}
+
+    async def cancel_stop(self, reason: str = "cancelled on the monitor") -> dict[str, Any]:
+        async with self._exclusive("cancel_stop", PRIORITY_KEYPAD):
+            self._expire_stop()
+            if self.stop_pending is None:
+                raise HubError(INVALID_STATE, "no stop is waiting for confirmation")
+            sid = self.stop_pending["session_id"]
+            self._cancel_stop(reason)
+            return {"session_id": sid, "cancelled": True}
 
     async def _pause(self, s: Session) -> dict[str, Any]:
         """Keypad pause (AD-2): stop every live camera and the screen (concurrently), set
@@ -742,14 +864,15 @@ class SessionService:
             s.resume_auto_stop.pop(nid, None)
         s.resume_live = remembered
         s.user_hold = True
-        self._transition(s, Trigger.PAUSE)
+        self._transition(s, Trigger.PAUSE, "keypad")
         if s.segment is not None and s.segment.end_hub_ns is None:
             s.segment.end_hub_ns = self._clock.monotonic_ns()
         self._save(s)
         resume = [s.devices[n].label for n in remembered]
         failed = [s.devices[n].label for n in not_stopped]
         e = self._events.append(ev.SESSION_PAUSED, session_id=s.session_id, resume_live=resume, not_stopped=failed,
-                                results=results)
+                                results=results, actor="keypad",
+                                **({"key": self._keypad_key} if self._keypad_key else {}))
         return {"event_seq": e.seq, "resume_live": resume, "not_stopped": failed}
 
     async def _resume(self, s: Session) -> dict[str, Any]:
@@ -757,7 +880,7 @@ class SessionService:
         with their last clip name (the NN counts on), their remaining auto-stop, and the screen
         if screen_on. A camera offline now is restarted when it reconnects. Lock held."""
         s.user_hold = False
-        self._transition(s, Trigger.RESUME)
+        self._transition(s, Trigger.RESUME, "keypad")
         s.segments.append(Segment(index=len(s.segments) + 1, start_hub_ns=self._clock.monotonic_ns()))
         targets: list[tuple[str, Device | None, str]] = []
         for node_id, name in s.resume_live.items():
@@ -893,8 +1016,11 @@ class SessionService:
         for p in mine:
             if p.open:  # the recorder didn't report its end: close it now
                 self._close_screen_part(p, now, None)
+        duration_s = sum((p.end_hub_ns - p.start_hub_ns) / 1e9 for p in mine
+                         if p.start_hub_ns is not None and p.end_hub_ns is not None)
         self._events.append(ev.SCREEN_STOPPED, session_id=s.session_id, filename=mine[0].filename if mine else None,
-                            files=[p.filename for p in mine], reason=reason)
+                            files=[p.filename for p in mine], reason=reason,
+                            duration_s=round(duration_s, 3) if mine else None)
         self._save(s)
 
     def _on_screen_part(self, run: _ScreenRun, sp: ScreenPart) -> None:
@@ -984,7 +1110,7 @@ class SessionService:
                 s = found
             if s.state in OPEN_STATES:
                 raise HubError(INVALID_STATE, f"session {s.session_id} is {s.state.value}; end it first")
-            requests = await self._start_collection(s, "collect_files")
+            requests = await self._start_collection(s, "collect_files", actor="agent")
             return {**self._collection_summary(s), "requests": requests}
 
     def _collection_summary(self, s: Session) -> dict[str, Any]:
@@ -997,12 +1123,13 @@ class SessionService:
         return {"session_id": s.session_id, "state": s.state.value, "pending": pending,
                 "collected": sum(1 for p in s.parts if p.collected)}
 
-    async def _start_collection(self, s: Session, reason: str, node_id: str | None = None) -> list[dict[str, Any]]:
+    async def _start_collection(self, s: Session, reason: str, node_id: str | None = None,
+                                actor: str = "hub") -> list[dict[str, Any]]:
         """ended -> collecting (-> done when nothing is missing), then ask each device for its
         missing files. Call with the lock held."""
         if s.state is State.ENDED:
             # Nothing missing: straight to done (no empty 'collecting' in the history).
-            self._transition(s, Trigger.COLLECT if s.pending() else Trigger.COLLECTED)
+            self._transition(s, Trigger.COLLECT if s.pending() else Trigger.COLLECTED, actor)
         self._maybe_done(s)
         self._save(s)
         by_node: dict[str, list[Part]] = {}
@@ -1061,7 +1188,7 @@ class SessionService:
 
     def _maybe_done(self, s: Session) -> None:
         if s.state is State.COLLECTING and not s.pending():
-            self._transition(s, Trigger.COLLECTED)
+            self._transition(s, Trigger.COLLECTED, "hub")
 
     def upload_target(self, session_id: str, filename: str) -> tuple[str, bool] | None:
         """For the upload routes: (session folder, collected?) when `filename` is a part the hub
@@ -1181,7 +1308,7 @@ class SessionService:
                 sd.configured = {k: applied[k] for k in FORMAT_KEYS}
             self._settings_changed(d, "hub", applied, self._clock.monotonic_ns(),
                                    self._wall.local_now().isoformat(timespec="milliseconds"),
-                                   zoom_duration_s=body.get("zoom_duration_s"))
+                                   zoom_duration_s=body.get("zoom_duration_s"), actor="agent")
             return {"device": d.label, "ok": True, "applied": applied}
 
     def _is_recording(self, device: Device) -> bool:
@@ -1195,7 +1322,7 @@ class SessionService:
         return bool(device.recording_state.get("recording"))
 
     def _settings_changed(self, device: Device, source: str, changes: dict[str, Any], hub_ns: int, wall: str,
-                          zoom_duration_s: float | None = None) -> None:
+                          zoom_duration_s: float | None = None, actor: str | None = None) -> None:
         """Record an applied change: device state, event log, and (active session) the manifest.
         A change dated before the session was created (a queued local event) is logged only."""
         device.settings.apply(changes)
@@ -1205,7 +1332,8 @@ class SessionService:
             entry["zoom_duration_s"] = zoom_duration_s
         s = self.session
         active = s is not None and s.state in OPEN_STATES and hub_ns >= s.created_hub_ns
-        self._events.append(ev.SETTINGS_CHANGED, session_id=s.session_id if active and s else None, **entry)
+        self._events.append(ev.SETTINGS_CHANGED, session_id=s.session_id if active and s else None, **entry,
+                            **({"actor": actor} if actor is not None else {}))
         if active and s is not None:
             s.settings_changes.append(entry)
             self._save(s)
@@ -1273,6 +1401,7 @@ class SessionService:
             )
         self._collect_on_reconnect(device)
         self._restart_on_reconnect(device)
+        self._refresh_timelines()
         self._send_status(device.node_id, self._status_body())
 
     def on_node_event(self, device: Device, msg: dict[str, Any]) -> None:
@@ -1283,7 +1412,7 @@ class SessionService:
         now = self._clock.monotonic_ns() - age_ms * 1_000_000
         wall = (self._wall.local_now() - timedelta(milliseconds=age_ms)).isoformat(timespec="milliseconds")
         if mtype == "settings.changed":
-            self._settings_changed(device, msg["source"], msg["changes"], now, wall)
+            self._settings_changed(device, msg["source"], msg["changes"], now, wall, actor="phone")
             return
         if mtype in ("file.complete", "file.failed"):
             self._on_file_event(device, msg, wall)
@@ -1347,7 +1476,7 @@ class SessionService:
         if new_part and s.state in (State.COLLECTING, State.DONE):
             # A late part of a finished session: collect it too.
             if s.state is State.DONE:
-                self._transition(s, Trigger.COLLECT)
+                self._transition(s, Trigger.COLLECT, "hub")
             self._collect_later(s, device.node_id, "late_part")
         self._save(s)
 
@@ -1422,13 +1551,16 @@ class SessionService:
             raise HubError(INVALID_STATE, "no active session; call create_session first")
         return self.session
 
-    def _transition(self, s: Session, trigger: Trigger) -> None:
+    def _transition(self, s: Session, trigger: Trigger, actor: str) -> None:
+        """Fire `trigger`; `actor` is who caused it: keypad, agent or hub."""
         before = s.state
         after = s.machine.fire(trigger)
         hub_ns = self._clock.monotonic_ns()
-        s.state_history.append({"state": after.value, "hub_ns": hub_ns})
+        s.state_history.append({"state": after.value, "hub_ns": hub_ns, "actor": actor})
+        detail = {"key": self._keypad_key} if self._keypad_key and actor in ("keypad", "monitor") else {}
         self._events.append(
-            ev.SESSION_STATE, session_id=s.session_id, trigger=trigger.value, before=before.value, after=after.value
+            ev.SESSION_STATE, session_id=s.session_id, trigger=trigger.value, before=before.value, after=after.value,
+            actor=actor, **detail,
         )
 
     def _set_live(self, s: Session, device: Device, live: bool, reason: str) -> None:
@@ -1491,12 +1623,29 @@ class SessionService:
         try:
             self._storage.write_manifest(s.path, s.to_manifest())
             self._storage.write_clips(s.path, list(CSV_COLUMNS), s.csv_rows())
+            self._storage.write_timeline(s.path, "\n".join(self.timeline(s)) + "\n")
         except Exception as exc:  # the write must never take the session down; surfaced in status
             s.manifest_error = f"{type(exc).__name__}: {exc}"
             self._events.append(ev.MANIFEST_WRITE_FAILED, session_id=s.session_id, error=s.manifest_error)
         else:
             s.manifest_error = None
         self._publish_status()
+
+    def timeline(self, s: Session) -> list[str]:
+        """timeline.txt of `s` as lines (header first), from its events (core/timeline.py)."""
+        created = s.created_wall or datetime.fromisoformat(s.created_at)
+        return format_timeline(s.session_id, s.path, created, s.created_hub_ns, self._events.since(s.first_seq))
+
+    def _refresh_timelines(self, _device: Device | None = None) -> None:
+        """A device came or went: rewrite timeline.txt of every session not done yet (nothing
+        else in the folder changes, so no manifest write)."""
+        for s in self.sessions.values():
+            if s.state is State.DONE:
+                continue
+            try:
+                self._storage.write_timeline(s.path, "\n".join(self.timeline(s)) + "\n")
+            except Exception as exc:  # never takes the session down; the next _save retries
+                s.manifest_error = f"{type(exc).__name__}: {exc}"
 
     # --- session.status (hub -> node, informational) -------------------------------------------
 

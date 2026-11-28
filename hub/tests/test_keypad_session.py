@@ -128,10 +128,11 @@ def test_pause_hold_and_resume(kenv):
     connect()
     run(svc.create_session("/v"))
     run(svc.start_recording(None, "take"))
-    press("key2")  # screen on while recording: screen_01 starts now
+    press("knob_press")  # screen on while recording: screen_01 starts now
     assert screen.basename == "screen_01"
+    assert press("primary")["action"] == "ignored: already recording"
 
-    out = press("primary")
+    out = press("key2")
     assert out["action"] == "pause" and out["resume_live"] == ["iphone17"]
     s = svc.session
     assert s.state.value == "paused" and s.user_hold and s.live == {}
@@ -148,7 +149,7 @@ def test_pause_hold_and_resume(kenv):
     assert svc.add_marker("agent while paused")["markers"] == 1
     assert run(svc.configure_camera("iphone17", zoom=2.0))["ok"]
 
-    out = press("primary")
+    out = press("key2")
     assert out["action"] == "resume" and out["live"] == ["iphone17"] and "results" not in out
     assert logged(events, out)["results"] == [{"device": "iphone17", "ok": True, "file": "take_iphone17_02.mov"}]
     assert s.state.value == "recording" and not s.user_hold and screen.basename == "screen_02"
@@ -168,9 +169,9 @@ def test_agent_stop_while_paused_drops_camera_from_resume(kenv):
     svc, connect, press, _, events, *_ = kenv
     connect()
     press("primary")
-    press("primary")  # pause
+    press("key2")  # pause
     run(svc.stop_recording(["iphone17"]))
-    out = press("primary")  # resume
+    out = press("primary")  # resume (start while paused resumes)
     assert out["action"] == "resume" and out["live"] == [] and logged(events, out)["results"] == []
 
 
@@ -178,7 +179,7 @@ def test_agent_end_while_paused(kenv):
     svc, connect, press, storage, *_ = kenv
     connect()
     press("primary")
-    press("primary")
+    press("key2")
     out = run(svc.end_session())
     assert out["state"] == "collecting" and not svc.session.user_hold
     assert storage.manifests[-1]["user_hold"] is False
@@ -188,7 +189,7 @@ def test_screen_toggle_in_armed_applies_at_start(kenv):
     svc, connect, press, storage, events, screen, _ = kenv
     connect()
     run(svc.create_session("/v"))
-    out = press("key2")
+    out = press("knob_press")
     assert out["action"].startswith("screen on") and svc.screen_on and screen.starts == []
     assert svc.status()["screen"]["state"] == "idle" and svc.status()["screen"]["screen_on"]
     run(svc.start_recording(None, "shot"))  # an agent start counts as "the next start"
@@ -201,9 +202,9 @@ def test_screen_toggle_twice_while_recording_writes_rows(kenv):
     svc, connect, press, storage, events, screen, _ = kenv
     connect()
     press("primary")
-    press("key2")
+    press("knob_press")
     screen.split()  # part_max_s reached: screen_01_p2.mp4
-    out = press("key2")
+    out = press("knob_press")
     assert out["action"] == "screen off" and screen.basename is None
     m = storage.manifests[-1]
     shots = [p for p in m["segments"][0]["parts"] if p["node_id"] == "screen"]
@@ -222,13 +223,13 @@ def test_screen_failure_keeps_screen_on(kenv):
     svc, connect, press, storage, events, screen, _ = kenv
     press("primary")
     screen.fail = "Mutter ScreenCast CreateSession failed"
-    out = press("key2")
+    out = press("knob_press")
     assert out["error"] == "Mutter ScreenCast CreateSession failed"
     assert svc.screen_on and svc.status()["screen"]["state"] == "error"
     assert "screen.failed" in types(events)
     screen.fail = None
-    press("primary")  # pause
-    press("primary")  # resume: tries again
+    press("key2")  # pause
+    press("key2")  # resume: tries again
     # The failed start didn't use up a number, nor add the screen device.
     assert screen.basename == "screen_01" and svc.status()["screen"]["error"] is None
     assert files(storage) == ["screen_01.mp4"]
@@ -238,9 +239,9 @@ def test_screen_failure_cleared_by_screen_off(kenv):
     svc, _, press, _, _, screen, _ = kenv
     press("primary")
     screen.fail = "boom"
-    press("key2")
+    press("knob_press")
     assert svc.status()["screen"]["state"] == "error"
-    press("key2")  # off
+    press("knob_press")  # off
     assert svc.status()["screen"]["state"] == "idle" and svc.screen_error is None
     assert "screen" not in svc.session.devices
 
@@ -248,7 +249,7 @@ def test_screen_failure_cleared_by_screen_off(kenv):
 def test_screen_pipeline_error_mid_recording(kenv):
     svc, _, press, storage, events, screen, _ = kenv
     press("primary")
-    press("key2")
+    press("knob_press")
 
     async def fail_and_settle():
         screen.on_error("vah264enc0: encoder died")
@@ -260,13 +261,14 @@ def test_screen_pipeline_error_mid_recording(kenv):
     assert [e.data["reason"] for e in events.since(0) if e.type == "screen.stopped"] == ["error"]
 
 
-def test_end_from_knob_while_paused(kenv):
+def test_stop_key_while_paused(kenv):
     svc, connect, press, storage, events, screen, _ = kenv
     connect()
     press("primary")
-    press("key2")
-    press("primary")  # pause
-    out = press("end")
+    press("knob_press")
+    press("key2")  # pause
+    assert press("key3")["action"] == "stop requested"
+    out = press("key3")  # confirmed
     assert out["action"] == "end" and out["state"] == "collecting"
     assert out["collect"] == [{"device": "iphone17", "ok": True, "files": ["shoot_iphone17_01.mov"]}]
     assert [p.filename for p in svc.session.pending()] == ["shoot_iphone17_01.mov"]  # screen already in
@@ -274,38 +276,41 @@ def test_end_from_knob_while_paused(kenv):
 
 def test_end_with_only_the_screen_is_done(kenv):
     svc, _, press, storage, *_ = kenv
-    press("key2")
+    press("knob_press")
     press("primary")
-    assert press("end")["state"] == "done"
+    press("key3")
+    assert press("key3")["state"] == "done"
     assert files(storage) == ["screen_01.mp4"]
 
 
-def test_marker_and_ignored_presses(kenv):
+def test_ignored_presses(kenv):
     svc, connect, press, storage, events, *_ = kenv
-    assert press("key3")["action"].startswith("ignored:")
-    assert press("end")["action"] == "ignored: no open session"
-    assert press("knob_press")["action"] == "ignored: no action"
+    assert press("key3")["action"] == "ignored: no open session"
+    assert press("key2")["action"] == "ignored: nothing recording (state idle)"
+    assert press("end")["action"] == "ignored: no action"  # knob double press: logged only
     turn = press("knob_left", count=3)
     assert turn["action"] == "ignored: no action" and turn["count"] == 3
+    assert svc.session is None
     press("primary")
-    out = press("key3")
-    assert out["action"] == "marker" and out["marker"]["text"] == "keypad"
-    assert isinstance(storage.manifests[-1]["markers"][0]["hub_ns"], int)
-    press("primary")  # paused: markers still work
-    assert press("key3")["action"] == "marker"
+    assert press("end")["action"] == "ignored: no action" and svc.session.state.value == "recording"
 
 
 def test_key_actions_from_config():
+    """Every button is mappable; marker is still an option."""
     clock = FakeClock()
     events = EventLog(clock)
     registry = DeviceRegistry(clock, events)
-    svc = SessionService(clock, FakeWall(), events, registry, FakeLink(registry), FakeStorage(), FakeScheduler(),
-                         default_folder="/d", keypad_actions={"key2": "marker", "key3": "none"})
-    run(svc.on_keypad(KeyPress("primary", 1)))
+    storage = FakeStorage()
+    svc = SessionService(clock, FakeWall(), events, registry, FakeLink(registry), storage, FakeScheduler(),
+                         default_folder="/d", keypad_actions={"knob_press": "start", "key2": "marker", "key3": "none"})
+    run(svc.on_keypad(KeyPress("knob_press", 1)))
     run(svc.on_keypad(KeyPress("key2", 2)))
     run(svc.on_keypad(KeyPress("key3", 3)))
+    run(svc.on_keypad(KeyPress("primary", 4)))  # not in the map: no action
     by = {e.type: e.data["action"] for e in events.since(0) if e.type.startswith("keypad.")}
-    assert by["keypad.key2"] == "marker" and by["keypad.key3"] == "ignored: no action"
+    assert by == {"keypad.knob_press": "start", "keypad.key2": "marker", "keypad.key3": "ignored: no action",
+                  "keypad.primary": "ignored: no action"}
+    assert storage.manifests[-1]["markers"][0]["text"] == "keypad"
 
 
 def test_keypad_connection_in_status(kenv):
@@ -335,12 +340,12 @@ def test_keypad_goes_before_queued_agent_calls_and_is_never_dropped(kenv):
 
         waiting = asyncio.create_task(queued())
         await asyncio.sleep(0.05)
-        await svc.on_keypad(KeyPress("primary", 1))  # recording: pause
+        await svc.on_keypad(KeyPress("key2", 1))  # recording: pause
         order.append("keypad")
         await asyncio.gather(holder, waiting)
 
     run(race())
-    out = [e for e in events.since(0) if e.type == "keypad.primary"][-1].data
+    out = [e for e in events.since(0) if e.type == "keypad.key2"][-1].data
     assert out["action"] == "pause"  # ran before the queued stop, and wasn't dropped
     assert order == ["keypad", "agent stop"]
     waited = [e.data for e in events.since(0) if e.type == "keypad.waiting"]
@@ -352,12 +357,12 @@ def test_pause_with_failed_stop_excludes_camera(kenv):
     connect()
     press("primary")
     link.cameras[NODE].silent.add("record.stop")
-    out = press("primary")  # pause: iphone17's stop times out
+    out = press("key2")  # pause: iphone17's stop times out
     assert out["not_stopped"] == ["iphone17"] and out["resume_live"] == []
     paused = logged(events, out)
     assert paused["not_stopped"] == ["iphone17"] and paused["results"][0]["error"]["code"] == "DEVICE_OFFLINE"
     starts = sum(1 for m in link.cameras[NODE].received if m["type"] == "record.start")
-    out = press("primary")  # resume: no record.start to a camera that may still be recording
+    out = press("key2")  # resume: no record.start to a camera that may still be recording
     assert out["live"] == []
     assert sum(1 for m in link.cameras[NODE].received if m["type"] == "record.start") == starts
 
@@ -366,9 +371,9 @@ def test_offline_at_resume_is_restarted_on_reconnect(kenv):
     svc, connect, press, _, events, _, link = kenv
     connect()
     press("primary")
-    press("primary")  # pause
+    press("key2")  # pause
     svc._registry.get(NODE).connected = False  # dropped while paused
-    out = press("primary")
+    out = press("key2")
     assert out["pending_restart"] == ["iphone17"] and svc.status()["session"]["pending_restart"] == ["iphone17"]
     connect()  # reconnects: the node-ready path schedules the restart
     for timer in svc.test_scheduler.timers:
@@ -383,26 +388,27 @@ def test_auto_stop_survives_pause_and_resume(kenv):
     connect()
     run(svc.create_session("/v"))
     run(svc.start_recording(None, "short", duration_s=30))
-    press("primary")  # pause
+    press("key2")  # pause
     assert svc._timers == {} and svc.test_scheduler.timers[-1].cancelled
-    press("primary")  # resume
+    press("key2")  # resume
     timer = svc.test_scheduler.timers[-1]
     assert not timer.cancelled and 0 < timer.delay <= 30
     run(timer.fn())  # fires: the resumed clip is stopped
     assert svc.session.live == {}
 
 
-def test_end_from_knob_in_armed_is_done(kenv):
+def test_stop_key_in_armed_is_done(kenv):
     svc, connect, press, *_ = kenv
     connect()
     run(svc.create_session("/v"))
-    out = press("end")
+    press("key3")
+    out = press("key3")
     assert out["action"] == "end" and out["state"] == "done"
 
 
 def test_shutdown_stops_the_screen(kenv):
     svc, _, press, storage, events, screen, _ = kenv
-    press("key2")
+    press("knob_press")
     press("primary")
     assert screen.basename == "screen_01"
     run(svc.shutdown())
@@ -420,7 +426,7 @@ def test_no_screen_recorder():
     svc = SessionService(clock, FakeWall(), events, registry, FakeLink(registry), FakeStorage(), FakeScheduler(),
                          default_folder="/d", screen_unavailable="ModuleNotFoundError: No module named 'gi'")
     assert svc.status()["screen"]["state"] == "unavailable"
-    run(svc.on_keypad(KeyPress("key2", 1)))
+    run(svc.on_keypad(KeyPress("knob_press", 1)))
     out = events.since(0)[-1]
-    assert out.type == "keypad.key2" and out.data["action"].startswith("ignored: screen unavailable")
+    assert out.type == "keypad.knob_press" and out.data["action"].startswith("ignored: screen unavailable")
     assert svc.screen_on is False

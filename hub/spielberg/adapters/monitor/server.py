@@ -1,11 +1,18 @@
 """Kamal's monitor page (Story 1.8): a read-only local web page with a tile per camera.
 
 Served on 127.0.0.1:<monitor_port> only. `GET /` is the static page (static/), which polls
-`GET /api/monitor` every 500 ms and loads `GET /frame/{node_id}.jpg?seq=N` when a newer preview
+`GET /api/monitor` every 500 ms (tiles, header and the session log: the latest timeline.txt lines) and loads `GET /frame/{node_id}.jpg?seq=N` when a newer preview
 frame exists. Polling `/api/monitor` is what keeps the phones previewing: while any client
 polled within the last few seconds, the hub keeps sending each connected phone preview.start
-(core/preview.py); when polls stop, previews stop. Apart from that the page only reads hub state:
-no route starts, stops or configures anything.
+(core/preview.py); when polls stop, previews stop.
+
+Read-only except stop confirmation: a keypad stop press waits for a confirmation
+(`stop_pending` in /api/monitor), and `POST /api/confirm-stop` / `POST /api/cancel-stop` confirm
+or cancel it. These two are the page's only control actions; nothing else starts, stops or
+configures anything. Besides the loopback listener and the Host check they need
+`Content-Type: application/json` or `X-Spielberg: 1` (a cross-site form post can send neither,
+and a cross-site fetch with them needs a CORS preflight this app never answers). 409 when no
+stop is pending.
 """
 
 from __future__ import annotations
@@ -23,6 +30,7 @@ from starlette.requests import Request
 from starlette.responses import FileResponse, JSONResponse, Response
 from starlette.routing import Route
 
+from ...core.errors import HubError
 from ...core.ports import Clock
 from ...core.preview import FrameStore, PreviewLeases
 from ...core.registry import DeviceRegistry
@@ -35,6 +43,7 @@ STATIC = Path(__file__).resolve().parent / "static"
 STATIC_FILES = {"/": ("index.html", "text/html"), "/app.js": ("app.js", "text/javascript"),
                 "/style.css": ("style.css", "text/css")}
 MARKERS_SHOWN = 5
+TIMELINE_SHOWN = 30  # the latest timeline.txt lines of the latest session (oldest first)
 NO_STORE = {"Cache-Control": "no-store"}
 
 
@@ -69,7 +78,26 @@ class Monitor:
             *(Route(path, self.static, methods=["GET"]) for path in STATIC_FILES),
             Route("/api/monitor", self.api, methods=["GET"]),
             Route("/frame/{node_id}.jpg", self.frame, methods=["GET"]),
+            Route("/api/confirm-stop", self.confirm_stop, methods=["POST"]),
+            Route("/api/cancel-stop", self.cancel_stop, methods=["POST"]),
         ]
+
+    async def confirm_stop(self, request: Request) -> Response:
+        return await self._control(request, self.sessions.confirm_stop)
+
+    async def cancel_stop(self, request: Request) -> Response:
+        return await self._control(request, self.sessions.cancel_stop)
+
+    async def _control(self, request: Request, action: Callable[[], Any]) -> Response:
+        ctype = request.headers.get("content-type", "").split(";")[0].strip().lower()
+        if ctype != "application/json" and request.headers.get("x-spielberg") != "1":
+            return JSONResponse({"error": "needs Content-Type: application/json or X-Spielberg: 1"},
+                                status_code=403, headers=NO_STORE)
+        try:
+            out = await action()
+        except HubError as err:
+            return JSONResponse({"error": err.to_dict()}, status_code=409, headers=NO_STORE)
+        return JSONResponse(out, headers=NO_STORE)
 
     async def static(self, request: Request) -> Response:
         name, media = STATIC_FILES[request.url.path]
@@ -155,6 +183,10 @@ class Monitor:
             "devices": devices,
             # The keypad-only screen pseudo-device: a tile without a preview.
             "screen": {**screen, "recording": rec},
+            # The latest session's timeline.txt lines without the header, newest last.
+            "timeline": self.sessions.timeline(s)[1:][-TIMELINE_SHOWN:] if s is not None else [],
+            # A keypad stop waiting for its confirmation: {session_id, deadline_hub_ns, seconds_left}.
+            "stop_pending": self.sessions.stop_pending_status(),
         }
         return data, uploads, s.path if s is not None else self.default_folder
 

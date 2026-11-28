@@ -130,7 +130,13 @@ async def scenario(hub: Hub, folder: Path) -> None:
         # Collected: flat folder, every clip verified by size and sha256, no .part left.
         assert {r["collected"] for r in rows} == {"yes"}
         assert sorted(f.name for f in path.iterdir()) == sorted(
-            ["manifest.json", "clips.csv"] + [p["filename"] for p in seg["parts"]])
+            ["manifest.json", "clips.csv", "timeline.txt"] + [p["filename"] for p in seg["parts"]])
+        timeline = (path / "timeline.txt").read_text().splitlines()
+        assert timeline[0].startswith(f"Session {created['session_id']}   (folder: {path}")
+        assert any(line[10:] == "▷ armed               by agent" for line in timeline)
+        assert any(line[10:].startswith("● iphone17 recording  establishing_iphone17_01.mov") for line in timeline)
+        assert any(line[10:].startswith("■ ended               by agent") for line in timeline)
+        assert timeline[-1].endswith(f"collected {len(seg['parts'])}/{len(seg['parts'])} clips — done")
         for p in seg["parts"]:
             data = (path / p["filename"]).read_bytes()
             assert p["collected"] and p["collected_wall"] and p["bytes"] == len(data)

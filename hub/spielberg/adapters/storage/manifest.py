@@ -1,4 +1,4 @@
-"""Storage port: session folders, manifest.json and clips.csv.
+"""Storage port: session folders, manifest.json, clips.csv and timeline.txt.
 
 The core is the only author of the manifest (AD-6); this only validates it against
 protocol/manifest.schema.json and replaces the files atomically (temp file + os.replace), so
@@ -32,6 +32,7 @@ from ..protocol_schemas import ProtocolSchemas
 
 MANIFEST_NAME = "manifest.json"
 CLIPS_NAME = "clips.csv"
+TIMELINE_NAME = "timeline.txt"
 PART_SUFFIX = ".part"
 _HASH_BLOCK = 4 * 1024 * 1024
 
@@ -162,6 +163,9 @@ class FileStorage:
         writer.writeheader()
         writer.writerows(rows)
         _replace(Path(session_dir) / CLIPS_NAME, buf.getvalue())
+
+    def write_timeline(self, session_dir: str, text: str) -> None:
+        _replace(Path(session_dir) / TIMELINE_NAME, text)
 
 
 def _replace(target: Path, data: str) -> None:

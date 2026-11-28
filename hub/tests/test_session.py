@@ -49,6 +49,11 @@ class FakeStorage:
         assert all(list(r) == columns for r in rows)
         self.csv.append(rows)
 
+    def write_timeline(self, session_dir, text):
+        if self.fail:
+            raise OSError("disk full")
+        self.__dict__.setdefault("timelines", {})[session_dir] = text
+
     # Clip uploads: tests put what "arrived" over HTTP into `uploaded` (filename -> bytes).
     uploaded: dict
 

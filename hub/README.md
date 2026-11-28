@@ -56,8 +56,8 @@ claude mcp add --transport http spielberg http://127.0.0.1:8766/mcp
 
 ## Monitor page
 
-Open `http://127.0.0.1:8767` in a browser on the hub machine (Story 1.8). It is read-only: it
-never starts, stops or configures anything. The header shows the session id, its state (or "no
+Open `http://127.0.0.1:8767` in a browser on the hub machine (Story 1.8). It is read-only except stop
+confirmation (below): it never starts, stops or configures anything else. The header shows the session id, its state (or "no
 session"), the elapsed time, the last 5 markers (time into the session + text) and the free disk
 space where the session folder lives. Each camera that ever connected gets a tile:
 
@@ -67,17 +67,33 @@ space where the session folder lives. Each camera that ever connected gets a til
   first frame, and `preview unavailable: <reason>` in amber when the phone refused or didn't
   answer `preview.start` (the hub then asks again after 30 s, then every 60 s, and at once after
   a reconnect);
-- **● REC** with the clip file and a mm:ss timer while it records, or "idle";
+- **● REC** with the clip and a mm:ss timer while it records (`● REC shoot_iphone17_03 · 00:42`
+  on the preview, the file in the clip row), or "idle"; below it `session 12:34 total` while a
+  session is armed, recording or paused, so every new clip after a resume is clearly the same shoot;
 - format (`3840×2160 · 30 fps · HEVC`), zoom (`2.5×`) and the AF-L / AE-L / AWB-L lock badges;
 - upload progress (files and bytes) while its clips are collecting;
 - health (battery, thermal, free storage) as "—" until Epic 4 reports them;
 - offline cameras are greyed out with their last frame dimmed.
 
-After the cameras comes a **screen** tile (no preview): `screen on` / `screen off` (key 2),
+After the cameras comes a **screen** tile (no preview): `screen on` / `screen off` (knob press),
 **● REC** with `screen_<NN>.mp4` and a timer while it records, fps and codec from `[screen]`,
 and `unavailable: <reason>` (greyed) when the hub has no screen recorder. The header also shows
 `keypad connected` / `keypad disconnected` (hover for the detail, e.g. the missing udev rule),
 and the state badge reads `paused` after a keypad pause.
+
+Below the tiles, the **session log** shows the latest 30 lines of the latest session's
+`timeline.txt` (see "Session folder"), newest at the bottom, following new lines unless you
+scrolled up.
+
+**Stop confirmation (the page's only control).** A stop press (key 3) doesn't end the shoot at
+once: it opens a large red "End the shoot? Press STOP again or click Confirm — N s" modal with
+**Confirm** and **Cancel** and a countdown of `stop_confirm_s` (default 5). Confirm (or key 3
+again) ends the session; Cancel, the countdown running out, or key 1 / key 2 (which then only
+cancel, their own action is not applied) keep shooting. The page does this with
+`POST /api/confirm-stop` / `POST /api/cancel-stop`; both need `Content-Type: application/json`
+or `X-Spielberg: 1` (403 otherwise, so a cross-site form can't post them) and answer 409 when no
+stop is pending. `/api/monitor` has `stop_pending: {session_id, deadline_hub_ns, seconds_left}`
+or `null`, and `timeline` (the log lines). The agent's `end_session` never asks.
 
 The page polls `GET /api/monitor` (JSON) every 500 ms and loads `GET /frame/{node_id}.jpg?seq=N`
 when a newer frame exists. If a poll fails or takes over 2 s, the tiles dim under a "stale"
@@ -120,6 +136,31 @@ Timing is the hub's clock only: a clip starts and ends when the phone's `part.st
 `part.ended` reaches the hub. `clips.csv` lists `name,camera,file,start_wall,end_wall,
 duration_s,start_hub_ns,end_hub_ns,collected` per clip, ready for the editor.
 
+Session folder: `manifest.json` (the machine-readable record; `state_history` entries carry
+`actor`: keypad, agent, monitor or hub), `clips.csv`, **`timeline.txt`** and the clip files.
+`timeline.txt` is the human-readable log of the shoot, rewritten atomically with the manifest
+(and when a phone comes or goes): local `HH:MM:SS`, one line per thing that happened and who
+did it, so the clips of one shoot read as one story across pauses:
+
+```
+Session 20261128-143514   (folder: /home/kamal/Videos/spielberg/20261128-143514, created 14:35:14)
+14:35:14  ▶ started             by keypad (start key)
+14:35:15  ● iphone17 recording  shoot_iphone17_01.mov
+14:35:40  ⏸ paused              by keypad (pause key)   (iphone17 stopped: shoot_iphone17_01.mov, 25.1 s)
+14:35:52  ▶ resumed             by keypad (pause key)   (restarted iphone17)
+14:36:01  ◆ marker              "nice take"  by agent
+14:36:30  ⚠ stop requested — waiting for confirmation (keypad)
+14:36:31  ■ ended               by keypad (stop key, confirmed)   (iphone17 stopped: shoot_iphone17_02.mov, 39.0 s)
+14:36:48  ⬆ collected 2/2 clips — done
+```
+
+Lines: ▷ armed / ▶ started, resumed, restarted · ● clip start · ○ clip stop (folded into a
+pause or end line when that stopped it) · ▣ screen on/off/recording/stopped · ⏸ paused ·
+◆ marker · ⚙ settings (zoom, lens, locks, format; by agent, phone or hub) · ◎ snapshot ·
+⚠ offline, stop requested, verify/upload failures · ✓ online · ↩ stop cancelled · ■ ended ·
+⬆ collecting / each file collected / done. It is generated from the session's events
+(`core/timeline.py`), so it never disagrees with them.
+
 Collection (Story 1.7, `protocol/http.md`): each phone uploads its clips with `HEAD` (committed
 bytes) and chunked `PUT` with `Content-Range` into `<filename>.part` (fsynced per chunk), then
 sends `file.complete {bytes, sha256}`. The hub checks size and hash, renames the file into place
@@ -131,7 +172,7 @@ deletes the `.part` and logs `file.verify_failed` (the next request starts from 
 verified on its own). Verification runs off the event loop. A late part of a `done` session
 moves it back to `collecting` and is requested; a late `part.ended` never overwrites the
 verified size (`part.after_collected`). The
-folder ends flat: `manifest.json`, `clips.csv` and the clips. A phone offline at the end stays
+folder ends flat: `manifest.json`, `clips.csv`, `timeline.txt` and the clips. A phone offline at the end stays
 pending and is asked again when it reconnects. Finished sessions are kept by `session_id` in
 memory, so a new session can be created while an old one still collects, and late part or file
 events land in their own session. After a hub restart the old sessions are not reloaded: their
@@ -215,12 +256,17 @@ them exclusively with python-evdev, so no keystroke reaches the focused app.
 
 | On the pad | Sends | Reported button | Meaning |
 | --- | --- | --- | --- |
-| key 1 | F13 | `primary` | start / pause / resume |
-| key 2 | F14 | `key2` | `[keypad.actions]`, default `screen` (screen toggle) |
-| key 3 | F15 | `key3` | `[keypad.actions]`, default `marker` |
-| knob press, twice within 700 ms | F16 F16 | `end` | end the session |
-| knob press, once | F16 | `knob_press` | logged only (emitted after the 700 ms window) |
-| knob turn left / right | F17 / F18 | `knob_left` / `knob_right` | logged only; detents < 150 ms apart arrive as one event with `count` |
+| key 1 | F13 | `primary` | `start`: start (resume when paused) |
+| key 2 | F14 | `key2` | `pause`: pause / resume |
+| key 3 | F15 | `key3` | `end`: stop, after a confirmation |
+| knob press, once | F16 | `knob_press` | `screen`: screen recording on / off (emitted after the 700 ms double-press window) |
+| knob press, twice within 700 ms | F16 F16 | `end` | `none`: logged only |
+| knob turn left / right | F17 / F18 | `knob_left` / `knob_right` | `none`: logged only; detents < 150 ms apart arrive as one event with `count` |
+
+Every button's meaning comes from `[keypad.actions]` in `hub.toml`: one of `start`, `pause`,
+`end`, `screen`, `marker` (a marker `keypad`; unused by default) or `none`. A table there
+overrides only the buttons it lists. `[keypad] stop_confirm_s = 5` is the stop confirmation
+window (0: a stop press ends at once).
 
 Only key-downs count (key-up and autorepeat are ignored). Each press is
 `KeyPress(button, hub_ns, count)`; the pad appearing or disappearing is
@@ -231,11 +277,13 @@ The hub grabs the pad when it starts. If the pad is missing or unreadable, the h
 and `get_status` / the monitor show `keypad disconnected` (with the reason). What each press
 does (AD-2; the keypad always wins over the agent):
 
-- **key 1:** with no open session it creates one in `default_session_dir`, makes every
+- **start (key 1):** with no open session it creates one in `default_session_dir`, makes every
   connected camera live and records clip `shoot` (`shoot_iphone17_01.mov`; with no camera the
   session still starts). In `armed` it starts every connected camera (name `shoot`). In
-  `recording` it **pauses**: every live clip and the screen stop, the session is `paused` with
-  `user_hold`, and the agent's `start_recording` gets `USER_PAUSED`. In `paused` it **resumes**:
+  `paused` it resumes (as below); in `recording` it is ignored (`ignored: already recording`).
+- **pause (key 2):** in `recording` it **pauses**: every live clip and the screen stop, the
+  session is `paused` with `user_hold`, and the agent's `start_recording` gets `USER_PAUSED`.
+  In `paused` it **resumes**:
   a new segment, the cameras live before the pause restart with their last clip name
   (`shoot_iphone17_02.mov`) and what was left of a `duration_s` auto-stop, and the screen
   restarts if it is on. A camera whose stop failed at the pause may still be recording (AD-13):
@@ -247,20 +295,24 @@ does (AD-2; the keypad always wins over the agent):
   handshake (protocol/README.md). It is fire-and-forget (a background task, 3 s cap, failures
   logged at debug only), so it never holds up a press. The iPhone shows `⏸ PAUSED · <session_id>`
   in amber while paused, `● ARMED` when armed, `⬆ collecting` while collecting.
-- **knob double-press:** ends the session from `armed`, `recording` or `paused`, exactly like
-  `end_session` (then collecting -> done). Otherwise logged only.
-- **key 2 (`screen`):** toggles `screen_on`. While recording the screen starts / stops at once;
-  otherwise it applies at the next start or resume.
-- **key 3 (`marker`):** a marker `keypad` while `recording` or `paused`; otherwise logged only.
-- knob single press and turns, and `"none"`: logged only.
+- **stop (key 3):** from `armed`, `recording` or `paused` the first press only asks
+  (`keypad.stop_requested`, the monitor's stop modal). A second stop press or the monitor's
+  Confirm within `stop_confirm_s` ends the session exactly like `end_session` (then collecting
+  -> done; `keypad.stop_confirmed {by: keypad|monitor}`). The window running out, a start /
+  pause press (which then does nothing else) or the monitor's Cancel drop it
+  (`keypad.stop_cancelled {reason}`). With no open session: logged only.
+- **screen (knob press):** toggles `screen_on`. While recording the screen starts / stops at
+  once; otherwise it applies at the next start or resume.
+- **marker** (not mapped by default): a marker `keypad` while `recording` or `paused`.
+- the knob double press (`end`) and turns, and `"none"`: logged only.
 
 Every press is its own event: `keypad.primary`, `keypad.end`, `keypad.key2`, `keypad.key3`,
 `keypad.knob_press`, `keypad.knob_left`, `keypad.knob_right`, each with `count`, `press_hub_ns`
-and `action` (`start`, `pause`, `resume`, `end`, `screen on`, `screen off`, `marker`, or
-`ignored: <reason>`). Also logged: `keypad.connected` / `keypad.disconnected`,
+and `action` (`start`, `pause`, `resume`, `end`, `stop requested`, `stop cancelled`,
+`screen on`, `screen off`, `marker`, or `ignored: <reason>`). Also logged: `keypad.connected` / `keypad.disconnected`,
 `session.paused` / `session.resumed`, `screen.on` / `screen.off`, `screen.started` /
 `screen.stopped` (with the filename) and `screen.failed`. The per-camera results of a pause or
-resume are in `session.paused` / `session.resumed`; the `keypad.primary` event points to it
+resume are in `session.paused` / `session.resumed`; the press's `keypad.<button>` event points to it
 with `event_seq`. A press goes ahead of every agent call that is waiting for the session lock:
 it waits only for the call running now, and is never dropped. If that wait passes
 `command_timeout_s`, `keypad.waiting` is logged (the press still runs afterwards).
@@ -332,7 +384,7 @@ Files are `<basename>.mp4`, then `<basename>_p2.mp4`, `_p3`, ... split every `pa
 (default 600 s).
 
 In a session the screen is the keypad-only pseudo-device `screen`: it records while the session
-is `recording` and key 2 has turned `screen_on` on. Each run is one clip `screen_<NN>.mp4` (NN
+is `recording` and the knob press (screen action) has turned `screen_on` on. Each run is one clip `screen_<NN>.mp4` (NN
 counts per session; a pause and resume gives `screen_01.mp4`, `screen_02.mp4`), written straight
 into the session folder. Its parts go into the manifest and `clips.csv` (camera `screen`) with
 the recorder's hub times and sizes, already `collected` (no sha256, no upload). If the recorder
@@ -368,16 +420,18 @@ plugged in and the monitor page open (`http://127.0.0.1:8767`):
 
 | Press | Expect |
 | --- | --- |
-| key 1 | header `recording`; the iPhone tile shows `● REC shoot_iphone17_01.mov` |
-| key 2 | screen tile `screen on`, `● REC screen_01.mp4` |
-| key 1 | header `paused`; both REC badges go off; the iPhone shows `⏸ PAUSED · <session_id>` |
-| key 1 | header `recording`; `shoot_iphone17_02.mov` and `screen_02.mp4` |
-| key 3 | a `keypad` marker in the header |
-| knob twice (within 0.7 s) | `collecting` with the iPhone uploading, then `done` |
+| key 1 (start) | header `recording`; the iPhone tile shows `● REC shoot_iphone17_01 · 00:03` and `session … total`; the session log shows `▶ started by keypad (start key)` |
+| knob press | (after 0.7 s) screen tile `screen on`, `● REC screen_01` |
+| key 2 (pause) | header `paused`; both REC badges go off; the iPhone shows `⏸ PAUSED · <session_id>`; log `⏸ paused by keypad (pause key) (iphone17 stopped: …)` |
+| key 2 (resume) | header `recording`; `shoot_iphone17_02` and `screen_02`; log `▶ resumed … (restarted iphone17)` |
+| key 3 (stop) | the red "End the shoot?" modal with a 5 s countdown; nothing stops yet |
+| wait 5 s | the modal closes, still recording; log `↩ stop cancelled (timeout)` |
+| key 3, then Confirm (or key 3 again) | `collecting` with the iPhone uploading, then `done`; log ends `⬆ collected 2/2 clips — done` |
 
 Then check the folder (`ls ~/Videos/spielberg/<session_id>/`): `manifest.json`, `clips.csv`,
-`shoot_iphone17_01.mov`, `shoot_iphone17_02.mov`, `screen_01.mp4`, `screen_02.mp4`. Every press
-is in the events (`keypad.primary` ×3, `keypad.key2`, `keypad.key3`, `keypad.end`), e.g. with the
+`timeline.txt`, `shoot_iphone17_01.mov`, `shoot_iphone17_02.mov`, `screen_01.mp4`,
+`screen_02.mp4`, and `cat timeline.txt`. Every press is in the events (`keypad.primary`,
+`keypad.knob_press`, `keypad.key2` ×2, `keypad.key3` ×2-3, `keypad.stop_requested`, …), e.g. with the
 agent's `get_events` or in the hub log (`journalctl --user -u spielberg-hub | grep keypad.`).
 While paused, an agent `start_recording` must answer `USER_PAUSED`.
 

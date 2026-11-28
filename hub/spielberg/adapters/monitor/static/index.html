@@ -21,8 +21,23 @@
   </div>
 </header>
 <div id="stale" class="stale-banner" hidden></div>
+<div id="stop-modal" class="stop-modal" hidden role="alertdialog" aria-labelledby="stop-title">
+  <div class="stop-box">
+    <div id="stop-title" class="stop-title">End the shoot?</div>
+    <div class="stop-text">Press STOP again or click Confirm — <span id="stop-left" class="mono">5</span> s</div>
+    <div class="stop-buttons">
+      <button id="stop-confirm" class="btn btn-danger" type="button">Confirm</button>
+      <button id="stop-cancel" class="btn" type="button">Cancel</button>
+    </div>
+    <div id="stop-error" class="stop-error"></div>
+  </div>
+</div>
 <main id="grid" class="grid"></main>
 <p id="empty" class="empty" hidden>No camera has connected yet.</p>
+<section id="log-panel" class="log-panel" hidden>
+  <div class="log-head"><span class="k">session log</span><span id="log-session" class="mono"></span></div>
+  <pre id="log" class="log mono"></pre>
+</section>
 <script src="/app.js"></script>
 </body>
 </html>

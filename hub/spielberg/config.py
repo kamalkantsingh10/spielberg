@@ -9,6 +9,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from spielberg.core.ports import BUTTONS
+from spielberg.core.session import DEFAULT_KEYPAD_ACTIONS, DEFAULT_STOP_CONFIRM_S
+from spielberg.core.session import KEYPAD_ACTIONS as SESSION_KEYPAD_ACTIONS
 
 DEFAULT_TOML = """\
 # Spielberg hub settings. Restart the hub after editing.
@@ -39,17 +41,23 @@ auto_collect = true
 # vid = "1189"
 # pid = "8890"
 # knob_debounce_s = 0.15   # knob detents closer than this coalesce into one event with a count
-# double_press_ms = 700    # two knob presses within this = "end"; one press = "knob_press"
+# double_press_ms = 700    # two knob presses within this = button "end"; one press = "knob_press"
+# stop_confirm_s = 5       # a stop press waits this long for a second stop press / monitor Confirm (0: no confirmation)
 # [keypad.map]             # key the pad sends -> button it reports
-# KEY_F13 = "primary"      # key 1: start / pause / resume
+# KEY_F13 = "primary"
 # KEY_F14 = "key2"
 # KEY_F15 = "key3"
 # KEY_F16 = "knob_press"
 # KEY_F17 = "knob_left"
 # KEY_F18 = "knob_right"
-# [keypad.actions]         # what key2/key3 do: "screen", "marker" or "none"
-# key2 = "screen"
-# key3 = "marker"
+# [keypad.actions]         # button -> "start", "pause", "end", "screen", "marker" or "none"
+# primary = "start"        # key 1: start (resume when paused)
+# key2 = "pause"           # key 2: pause / resume
+# key3 = "end"             # key 3: stop (asks for confirmation)
+# knob_press = "screen"    # knob press: screen recording on / off
+# end = "none"             # knob double press: logged only
+# knob_left = "none"
+# knob_right = "none"
 # [screen]
 # part_max_s = 600
 # codec = "h264"        # or "h265"
@@ -58,10 +66,9 @@ auto_collect = true
 """
 
 KEYPAD_BUTTONS = BUTTONS
-# Buttons whose meaning is configurable, and the meanings they can take (core/session.py).
-# `primary` (start/pause/resume) and `end` (double knob press) are fixed.
-KEYPAD_ACTION_BUTTONS = ("key2", "key3", "knob_press", "knob_left", "knob_right")
-KEYPAD_ACTIONS = ("screen", "marker", "none")
+# Every button is mappable to one of the session's keypad actions (core/session.py).
+KEYPAD_ACTION_BUTTONS = BUTTONS
+KEYPAD_ACTIONS = SESSION_KEYPAD_ACTIONS
 
 
 @dataclass(frozen=True)
@@ -76,10 +83,11 @@ class KeypadConfig:
             "KEY_F17": "knob_left", "KEY_F18": "knob_right",
         }
     )
-    # button -> action; buttons not listed do nothing (logged only). Kamal's mapping, 2026-11-28.
-    actions: dict[str, str] = field(default_factory=lambda: {"key2": "screen", "key3": "marker"})
+    # button -> action (a hub.toml map overrides only the buttons it lists). Kamal's mapping, 2026-11-28.
+    actions: dict[str, str] = field(default_factory=lambda: dict(DEFAULT_KEYPAD_ACTIONS))
     knob_debounce_s: float = 0.15
     double_press_ms: float = 700.0
+    stop_confirm_s: float = DEFAULT_STOP_CONFIRM_S
 
 
 @dataclass(frozen=True)
@@ -197,9 +205,10 @@ def _keypad(data: object, path: Path) -> KeypadConfig:
 
     return KeypadConfig(
         vid=usb_id("vid", defaults.vid), pid=usb_id("pid", defaults.pid), key_map=dict(key_map),
-        actions=dict(actions),
+        actions={**defaults.actions, **actions},  # unlisted buttons keep their default
         knob_debounce_s=number("knob_debounce_s", defaults.knob_debounce_s, 2),
         double_press_ms=number("double_press_ms", defaults.double_press_ms, 2000),
+        stop_confirm_s=number("stop_confirm_s", defaults.stop_confirm_s, 60),
     )
 
 

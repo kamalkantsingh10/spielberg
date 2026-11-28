@@ -1,10 +1,12 @@
-// Spielberg monitor: polls /api/monitor every 500 ms, one tile per camera. Read-only.
+// Spielberg monitor: polls /api/monitor every 500 ms, one tile per camera. Read-only except
+// confirming or cancelling a keypad stop (the stop modal).
 "use strict";
 
 const POLL_MS = 500;
 const STALE_S = 3;
 const tiles = new Map(); // node_id -> {el, img, shownSeq, loading}
 let screenTile = null; // the screen pseudo-device: no preview, keypad-only
+const TOTAL_STATES = new Set(["armed", "recording", "paused"]); // tiles show "session MM:SS total"
 
 const $ = (id) => document.getElementById(id);
 
@@ -81,7 +83,8 @@ function makeTile(d) {
   const r4 = el("div", "row health");
   t.health = el("span", "mono");
   r4.append(el("span", "k", "health"), t.health);
-  body.append(r1, r2, t.uploadRow, r4);
+  t.total = el("div", "session-total mono");
+  body.append(r1, t.total, r2, t.uploadRow, r4);
 
   t.el.append(head, view, body);
   t.shownSeq = 0;
@@ -89,7 +92,17 @@ function makeTile(d) {
   return t;
 }
 
-function updateTile(t, d) {
+function stem(file) {
+  return String(file || "").replace(/\.[^.]+$/, "");
+}
+
+function updateTotal(t, session) {
+  const show = session && TOTAL_STATES.has(session.state);
+  t.total.hidden = !show;
+  t.total.textContent = show ? `session ${mmss(session.elapsed_s)} total` : "";
+}
+
+function updateTile(t, d, session) {
   t.el.classList.toggle("offline", !d.connected);
   t.el.classList.toggle("recording", !!d.recording);
   t.label.textContent = d.label;
@@ -122,7 +135,8 @@ function updateTile(t, d) {
 
   if (d.recording) {
     t.rec.hidden = false;
-    t.rec.replaceChildren(document.createTextNode("● REC"), el("span", "mono", mmss(d.recording.elapsed_s)));
+    t.rec.replaceChildren(document.createTextNode("● REC"),
+      el("span", "mono", `${stem(d.recording.file)} · ${mmss(d.recording.elapsed_s)}`));
     t.clip.className = "clip live";
     t.clip.textContent = `● ${d.recording.file}  ${mmss(d.recording.elapsed_s)}`;
   } else {
@@ -149,6 +163,7 @@ function updateTile(t, d) {
 
   const h = d.health || {};
   const dash = (v) => (v === null || v === undefined ? "—" : v);
+  updateTotal(t, session);
   t.health.textContent = `battery ${dash(h.battery)} · thermal ${dash(h.thermal)} · storage ${h.free_storage == null ? "—" : bytes(h.free_storage)}`;
 }
 
@@ -172,12 +187,13 @@ function makeScreenTile() {
   const r2 = el("div", "row");
   t.format = el("span", "mono");
   r2.append(el("span", "k", "screen"), t.format);
-  body.append(r1, r2);
+  t.total = el("div", "session-total mono");
+  body.append(r1, t.total, r2);
   t.el.append(head, view, body);
   return t;
 }
 
-function updateScreenTile(t, sc) {
+function updateScreenTile(t, sc, session) {
   const available = sc.state !== "unavailable";
   t.el.classList.toggle("offline", !available);
   t.el.classList.toggle("recording", !!sc.recording);
@@ -188,7 +204,8 @@ function updateScreenTile(t, sc) {
   else t.note.textContent = "no preview";
   if (sc.recording) {
     t.rec.hidden = false;
-    t.rec.replaceChildren(document.createTextNode("● REC"), el("span", "mono", mmss(sc.recording.elapsed_s)));
+    t.rec.replaceChildren(document.createTextNode("● REC"),
+      el("span", "mono", `${stem(sc.recording.file) || sc.recording.clip} · ${mmss(sc.recording.elapsed_s)}`));
     t.clip.className = "clip live";
     t.clip.textContent = `● ${sc.recording.file || sc.recording.clip}  ${mmss(sc.recording.elapsed_s)}`;
   } else {
@@ -197,6 +214,7 @@ function updateScreenTile(t, sc) {
     t.clip.textContent = sc.screen_on ? "idle (records while the session records)" : "idle";
   }
   const codec = sc.codec ? String(sc.codec).toUpperCase() : "—";
+  updateTotal(t, session);
   t.format.textContent = `${sc.fps || "—"} fps · ${codec}${sc.container ? " · " + sc.container : ""}`;
 }
 
@@ -242,7 +260,7 @@ function render(data) {
       tiles.set(d.node_id, t);
       grid.append(t.el);
     }
-    updateTile(t, d);
+    updateTile(t, d, data.session);
   }
   for (const [id, t] of tiles) {
     if (!seen.has(id)) { t.el.remove(); tiles.delete(id); }
@@ -250,9 +268,49 @@ function render(data) {
   if (data.screen) {
     if (!screenTile) screenTile = makeScreenTile();
     if (grid.lastElementChild !== screenTile.el) grid.append(screenTile.el); // last, after the cameras
-    updateScreenTile(screenTile, data.screen);
+    updateScreenTile(screenTile, data.screen, data.session);
   }
   $("empty").hidden = data.devices.length > 0 || !!data.screen;
+  renderLog(data);
+  renderStop(data.stop_pending);
+}
+
+// A keypad stop waiting for its confirmation: the big modal with a countdown. Confirm / Cancel
+// are the page's only control actions.
+function renderStop(p) {
+  $("stop-modal").hidden = !p;
+  if (p) $("stop-left").textContent = String(Math.ceil(p.seconds_left));
+  else $("stop-error").textContent = "";
+}
+
+async function stopAction(path) {
+  $("stop-error").textContent = "";
+  try {
+    const resp = await fetch(path, { method: "POST", headers: { "Content-Type": "application/json", "X-Spielberg": "1" },
+                                     body: "{}", signal: AbortSignal.timeout(15000) });
+    if (resp.status === 409) { $("stop-modal").hidden = true; return; } // lapsed or already handled
+    if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+    $("stop-modal").hidden = true;
+  } catch (e) {
+    $("stop-error").textContent = `failed: ${e.message || e.name}`;
+  }
+}
+
+$("stop-confirm").addEventListener("click", () => stopAction("/api/confirm-stop"));
+$("stop-cancel").addEventListener("click", () => stopAction("/api/cancel-stop"));
+
+// Session log: the latest timeline.txt lines, newest at the bottom. Follows new lines unless
+// the reader scrolled up.
+function renderLog(data) {
+  const lines = data.timeline || [];
+  $("log-panel").hidden = !data.session;
+  $("log-session").textContent = data.session ? `${data.session.session_id} · timeline.txt` : "";
+  const log = $("log");
+  const text = lines.join("\n");
+  if (log.textContent === text) return;
+  const atBottom = log.scrollHeight - log.scrollTop - log.clientHeight < 24;
+  log.textContent = text;
+  if (atBottom) log.scrollTop = log.scrollHeight;
 }
 
 // A failed or slow poll: everything on screen is stale. Tiles dim and the REC timers visibly

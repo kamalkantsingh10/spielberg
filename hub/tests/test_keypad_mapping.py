@@ -179,13 +179,18 @@ def test_keypad_config_defaults_and_overrides(tmp_path: Path):
     p = tmp_path / "hub.toml"
     p.write_text("")
     assert load_config(p).keypad == KeypadConfig()
-    assert load_config(p).keypad.actions == {"key2": "screen", "key3": "marker"}
+    assert load_config(p).keypad.actions == {"primary": "start", "key2": "pause", "key3": "end",
+                                             "knob_press": "screen", "end": "none", "knob_left": "none",
+                                             "knob_right": "none"}
+    assert load_config(p).keypad.stop_confirm_s == 5.0
     p.write_text('[keypad]\nvid = "1a2b"\npid = "3c4d"\nknob_debounce_s = 0.2\ndouble_press_ms = 300\n'
-                 '[keypad.map]\nKEY_A = "primary"\n[keypad.actions]\nkey2 = "marker"\nkey3 = "none"\n')
+                 'stop_confirm_s = 0\n'
+                 '[keypad.map]\nKEY_A = "primary"\n[keypad.actions]\nkey2 = "marker"\nknob_left = "end"\n')
     k = load_config(p).keypad
-    assert (k.vid, k.pid, k.key_map, k.knob_debounce_s, k.double_press_ms) == (
-        0x1A2B, 0x3C4D, {"KEY_A": "primary"}, 0.2, 300.0)
-    assert k.actions == {"key2": "marker", "key3": "none"}
+    assert (k.vid, k.pid, k.key_map, k.knob_debounce_s, k.double_press_ms, k.stop_confirm_s) == (
+        0x1A2B, 0x3C4D, {"KEY_A": "primary"}, 0.2, 300.0, 0.0)
+    # Unlisted buttons keep their default.
+    assert k.actions == {**KeypadConfig().actions, "key2": "marker", "knob_left": "end"}
 
 
 @pytest.mark.parametrize("body", [
@@ -195,7 +200,9 @@ def test_keypad_config_defaults_and_overrides(tmp_path: Path):
     '[keypad]\nknob_debounce_s = -1\n',
     '[keypad]\ndouble_press_ms = "fast"\n',
     '[keypad.actions]\nkey2 = "explode"\n',
-    '[keypad.actions]\nprimary = "marker"\n',
+    '[keypad.actions]\nprimary = "record"\n',
+    '[keypad.actions]\nkey9 = "start"\n',
+    '[keypad]\nstop_confirm_s = 99\n',
 ])
 def test_bad_keypad_config(tmp_path: Path, body: str):
     p = tmp_path / "hub.toml"

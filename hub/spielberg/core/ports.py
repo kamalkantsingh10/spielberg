@@ -51,6 +51,10 @@ class Storage(Protocol):
         """Replace clips.csv atomically: a header row, then one row per clip."""
         ...
 
+    def write_timeline(self, session_dir: str, text: str) -> None:
+        """Replace timeline.txt atomically (the human-readable session log, core/timeline.py)."""
+        ...
+
     def finish_file(self, session_dir: str, filename: str, nbytes: int, sha256: str) -> str | None:
         """Verify an uploaded clip (Story 1.7): <filename>.part must have exactly nbytes bytes and
         that SHA-256 (lower-case hex). On success rename it to <filename> and return None. On a
@@ -72,8 +76,8 @@ class Scheduler(Protocol):
 # --- Epic 2: keypad and screen recorder ---------------------------------------------------------
 
 # What the pad reports. The meaning is the session's business (Story 2.2, core/session.py):
-# `primary` is start/pause/resume on one key, `end` is a double press of the knob, key2/key3 get
-# their action from hub.toml [keypad.actions]; knob_press and the knob turns are logged only.
+# each button gets its action from hub.toml [keypad.actions] (default: primary start, key2
+# pause/resume, key3 stop, knob_press screen; `end` = a double knob press, logged only).
 Button = Literal["primary", "key2", "key3", "knob_press", "end", "knob_left", "knob_right"]
 BUTTONS: tuple[Button, ...] = ("primary", "key2", "key3", "knob_press", "end", "knob_left", "knob_right")
 KNOB_TURNS: tuple[Button, ...] = ("knob_left", "knob_right")
