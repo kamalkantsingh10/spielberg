@@ -81,6 +81,10 @@
       "type": "string",
       "minLength": 1,
       "description": "Where frame timestamps come from, e.g. capture_session_clock (iOS) or REALTIME / UNKNOWN (Android)."
+    },
+    "snapshot_source": {
+      "enum": ["video_data_output", "photo_output"],
+      "description": "Optional: which frame source answers snapshot.request. video_data_output = the latest buffer of a video data output running next to the movie output; photo_output = an AVCapturePhotoOutput fallback when the session can't add a video data output."
     }
   }
 }

@@ -2,9 +2,10 @@
 title: 'Story 1.6: The agent checks framing with a snapshot'
 type: 'feature'
 created: '2026-11-28'
-status: 'in-progress'
+status: 'in-review'
 route: 'dispatch'
 review_loop_iteration: 0
+baseline_commit: '51da49ac45e9f606f13a656d83ffe6c5cadff7f8'
 context:
   - '{project-root}/documents/implementation-artifacts/epic-1-context.md'
   - '{project-root}/protocol/README.md'
@@ -74,12 +75,12 @@ context:
 ## Tasks & Acceptance
 
 **Execution:**
-- [ ] `protocol/messages/snapshot.request.schema.json`, an optional `snapshot_source` in the capabilities report, `protocol/http.md` (the route), and the README.
-- [ ] `hub/spielberg/core/snapshots.py` + `adapters/nodes/ws.py` route + `adapters/mcp/server.py` `get_snapshot` + config `snapshot_timeout_s`.
-- [ ] `hub/tools/fake_node.py` + `hub/tests/` -- unit tests for request bookkeeping (expiry, single use) and an integration test for every matrix row.
-- [ ] `ios/Sources/Spielberg/{CameraController,HubClient}.swift` (+ a new `Snapshotter.swift` if cleaner) -- the latest-frame buffer, JPEG encode, upload.
-- [ ] `hub/tools/snapshot_demo.py` -- saves `get_snapshot` output to a file, idle and then during a 10 s recording, and reports clip continuity.
-- [ ] `hub/README.md`, `ios/README.md`.
+- [x] `protocol/messages/snapshot.request.schema.json`, an optional `snapshot_source` in the capabilities report, `protocol/http.md` (the route), and the README.
+- [x] `hub/spielberg/core/snapshots.py` + `adapters/nodes/ws.py` route + `adapters/mcp/server.py` `get_snapshot` + config `snapshot_timeout_s`.
+- [x] `hub/tools/fake_node.py` + `hub/tests/` -- unit tests for request bookkeeping (expiry, single use) and an integration test for every matrix row.
+- [x] `ios/Sources/Spielberg/{CameraController,HubClient}.swift` (+ a new `Snapshotter.swift` if cleaner) -- the latest-frame buffer, JPEG encode, upload.
+- [x] `hub/tools/snapshot_demo.py` -- saves `get_snapshot` output to a file, idle and then during a 10 s recording, and reports clip continuity.
+- [x] `hub/README.md`, `ios/README.md`.
 
 **Acceptance Criteria:**
 - Given the iPhone connected, when `snapshot_demo.py` runs, then JPEGs are saved for idle and mid-recording, and the recording is one continuous clip.
@@ -95,6 +96,31 @@ context:
 ## Spec Change Log
 
 ## Review Triage Log
+
+Pass 1 patches applied; full suite green. Device check batched with 1.7 and 1.8 (Kamal).
+
+Pass 1 (BH = blind hunter, ECH = edge-case hunter, VG = verification gap):
+
+| Finding | Verdict | Route |
+|---|---|---|
+| Photo fallback reconfigures a live output (BH, ECH) | medium | Patch |
+| Photo delegate leak/hang (BH, ECH) | medium | Patch |
+| Stale held buffer, no freshness check (BH, ECH) | medium | Patch |
+| Full-rate 4K video data output cost (BH) | medium | Patch (throttle to 4 fps in the delegate) |
+| Disconnect while waiting gives the full timeout (BH, ECH) | medium | Patch |
+| INVALID_STATE undocumented; refusal untested (BH, ECH, VG) | medium | Patch |
+| No snapshot.failed event (BH) | low | Patch |
+| `latest` unused (BH) | low | Patch (shown in get_status) |
+| zoom is the commanded value (BH) | low | Patch (doc) |
+| quality not exposed (BH) | low | Patch |
+| Content-Type checked late; 413 without drain (BH, ECH) | low | Patch |
+| Race in the integration test (BH, ECH) | low | Patch |
+| fake_node URLError/IPv6 (ECH) | low | Patch |
+| source data race; stale lastError; SOF 0 (BH, ECH) | low | Patch |
+| timeout config not asserted (VG) | low | Patch |
+| Upload not tied to the requesting peer (BH) | low | Rejected: trusted LAN (spine Deferred); the request_id is single-use and expires |
+| Upload-before-reply ordering untested (BH) | low | Rejected (the future is registered before send by construction) |
+| iOS orientation/scale untested (VG) | low | Deferred (no Swift test target; manual checklist) |
 
 ## Verification
 

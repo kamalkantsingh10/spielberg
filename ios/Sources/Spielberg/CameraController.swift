@@ -87,6 +87,8 @@ final class CameraController: NSObject, ObservableObject, @unchecked Sendable {
 
     private let sessionQueue = DispatchQueue(label: "com.backyardbotics.spielberg.session")
     private let movieOutput = AVCaptureMovieFileOutput()
+    /// Single-shot JPEGs for `snapshot.request` (frame source next to the movie output).
+    private let snapshotter = Snapshotter()
     private var videoDevice: AVCaptureDevice?
     private var isConfigured = false
 
@@ -214,6 +216,12 @@ final class CameraController: NSObject, ObservableObject, @unchecked Sendable {
             report("Camera does not support lens switching while recording")
         }
 
+        // Snapshot frames: a video data output if the session takes one next to the movie
+        // output, else a photo output. Added inside the same configuration block, after the format.
+        if snapshotter.attach(to: session, device: device) == nil {
+            report("Snapshots unavailable: no frame output could be added")
+        }
+
         session.commitConfiguration()
 
         // Codec selection depends on the committed format.
@@ -336,7 +344,8 @@ final class CameraController: NSObject, ObservableObject, @unchecked Sendable {
             let body = Capabilities.reportBody(device: device,
                                                movieOutput: self.movieOutput,
                                                zoomStops: Self.zoomStops(for: device),
-                                               maxZoom: Self.clampZoom(.greatestFiniteMagnitude, for: device))
+                                               maxZoom: Self.clampZoom(.greatestFiniteMagnitude, for: device),
+                                               snapshotSource: self.snapshotter.source?.rawValue)
             DispatchQueue.main.async { completion(body) }
         }
     }
@@ -646,6 +655,31 @@ final class CameraController: NSObject, ObservableObject, @unchecked Sendable {
         }
     }
 
+    /// Why a `snapshot.request` can't be answered right now (e.g. "frame stale"), or nil (main queue).
+    var snapshotUnavailableReason: String? {
+        guard permissionMessage == nil, isSessionReady else { return "camera not ready" }
+        return snapshotter.unavailableReason()
+    }
+
+    /// `snapshot.request`: one JPEG of what the clip sees (same orientation and zoom), at most
+    /// `maxWidth` px wide. Never touches the movie output, so a recording continues untouched.
+    /// While recording the orientation is the clip's; idle it is what the next clip would get.
+    /// Completion on main with the JPEG, or nil and a reason.
+    func captureSnapshot(maxWidth: Int, quality: Double, completion: @escaping (Data?, String?) -> Void) {
+        let idleAngle = rotationCoordinator?.videoRotationAngleForHorizonLevelCapture ?? 90
+        sessionQueue.async {
+            guard self.isConfigured else {
+                return DispatchQueue.main.async { completion(nil, "camera not ready") }
+            }
+            var angle = idleAngle
+            if self.movieOutput.isRecording, let connection = self.movieOutput.connection(with: .video) {
+                angle = connection.videoRotationAngle
+            }
+            self.snapshotter.capture(maxWidth: maxWidth, quality: quality, rotationAngle: angle,
+                                     completion: completion)
+        }
+    }
+
     // MARK: Preview & rotation (main queue)
 
     /// Called by `PreviewView` once its layer exists.
@@ -803,9 +837,15 @@ final class CameraController: NSObject, ObservableObject, @unchecked Sendable {
     private func observeNotifications() {
         let center = NotificationCenter.default
         let stopIfRecording: (Notification) -> Void = { [weak self] _ in
-            guard let self, self.isRecordingActive else { return }
+            guard let self else { return }
+            self.snapshotter.releaseFrame()
+            guard self.isRecordingActive else { return }
             self.stopRecording(interrupted: true)
         }
+        notificationTokens.append(center.addObserver(forName: AVCaptureSession.didStopRunningNotification,
+                                                     object: session, queue: .main) { [weak self] _ in
+            self?.snapshotter.releaseFrame()
+        })
         notificationTokens.append(center.addObserver(forName: AVCaptureSession.wasInterruptedNotification,
                                                      object: session, queue: .main, using: stopIfRecording))
         notificationTokens.append(center.addObserver(forName: UIApplication.didEnterBackgroundNotification,
@@ -813,6 +853,7 @@ final class CameraController: NSObject, ObservableObject, @unchecked Sendable {
         notificationTokens.append(center.addObserver(forName: AVCaptureSession.runtimeErrorNotification,
                                                      object: session, queue: .main) { [weak self] note in
             guard let self else { return }
+            self.snapshotter.releaseFrame()
             let error = note.userInfo?[AVCaptureSessionErrorKey] as? NSError
             self.statusMessage = "Camera error: \(error?.localizedDescription ?? "unknown")"
             if self.isRecordingActive { self.stopRecording(interrupted: true) }

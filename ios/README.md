@@ -86,6 +86,25 @@ keeps going. A zoom-stop tap or pinch on the phone itself is sent as
 If the link is down when a part event happens, the event is kept and sent after
 the next reconnect. A dropped link never stops a recording.
 
+`snapshot.request` (Story 1.6, `Snapshotter.swift`) is answered with `reply`
+at once, then one JPEG goes up with `PUT http://<hub>:<port>/snapshots/<request_id>`
+(`Content-Type: image/jpeg`, same host and port as the WebSocket, via
+`URLSession`). The frame source is an `AVCaptureVideoDataOutput` added next to
+the movie output (420f, `alwaysDiscardsLateVideoFrames`); its delegate keeps a
+reference to the newest pixel buffer at most 4 times a second (other frames are
+dropped unretained), never serves a frame older than about 1 s (`INVALID_STATE`
+"frame stale"), and lets go of it when the session stops or is interrupted. The rotate + Lanczos scale to
+`max_width` + JPEG encode (Core Image) happen only when a snapshot is asked
+for. If the session can't add a video data output next to the movie output, it
+falls back to an `AVCapturePhotoOutput` capture at the smallest photo size (set
+once during session setup) with `.speed` prioritization. The path in use is logged (`Spielberg snapshot source:`)
+and reported as `snapshot_source` in the capabilities report. The movie output is
+never touched, so a recording continues. The JPEG has the clip's orientation
+while recording (the orientation the clip started with) and the current
+horizon-level orientation when idle; the zoom is whatever the camera shows. A
+failed capture or upload shows in orange (`snapshot failed: ...`; the hub then
+times out) until the next good upload clears it.
+
 A rejection from the hub (an `error` frame) or a link failure shows in orange
 under the state, for example `UNSUPPORTED: ...`; a Keychain problem with the
 `node_id` shows in red (`identity not saved: <status>`). A dropped link never
@@ -189,3 +208,14 @@ Still to check by hand on the phone (Story 1.5):
       `AF-L`, gets `INVALID_STATE` for 1080p, and the clip is one file.
 - [ ] A zoom-stop tap on the phone shows up in the manifest's
       `settings_changes` with `source: "local"`.
+
+Still to check by hand on the phone (Story 1.6):
+
+- [ ] With the hub restarted and the app reinstalled, `list_devices` shows
+      `snapshot_source` (`video_data_output` expected; `photo_output` means the
+      fallback is active).
+- [ ] `tools/snapshot_demo.py` saves `idle.jpg` and three `recording-*.jpg`,
+      each about 640 px wide, upright, and `recording-2x.jpg` visibly zoomed;
+      each arrives within about 1 s.
+- [ ] The demo reports one continuous clip, and the clip plays with no gap or
+      stutter around the snapshot times (still 4K/30 HEVC in `ffprobe`).

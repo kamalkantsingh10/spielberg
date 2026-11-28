@@ -7,10 +7,13 @@
     uv run python tools/fake_node.py --bad-frame        # non-JSON first frame -> UNSUPPORTED
     uv run python tools/fake_node.py --refuse record.start   # answer that command with an error
     uv run python tools/fake_node.py --silent record.start   # never answer it (hub times out)
+    uv run python tools/fake_node.py --silent snapshot.upload   # reply to snapshot.request, never PUT
 
 After the handshake it answers camera.configure (format, zoom, locks; reply applied {...}),
 record.start and record.stop like a phone (part.started / part.ended, using the exact file name
-the hub sends in record.start). Format changes while recording get INVALID_STATE.
+the hub sends in record.start). Format changes while recording get INVALID_STATE. A
+snapshot.request is answered with reply {ok}, then a tiny 16x9 JPEG is PUT to
+/snapshots/{request_id} on the hub's node port.
 """
 
 from __future__ import annotations
@@ -20,6 +23,8 @@ import asyncio
 import json
 import sys
 import time
+import urllib.error
+import urllib.request
 import uuid
 from typing import Any
 
@@ -28,6 +33,29 @@ from websockets.exceptions import ConnectionClosed
 
 # Stable default so reruns exercise the reconnect path (entry updated in place).
 DEFAULT_NODE_ID = "6f1c2a9e-3b7d-4c2e-9a1f-0d5e8b7c4a21"
+
+# A valid 16x9 grey baseline JPEG (159 bytes), the fake camera's "frame".
+TINY_JPEG = bytes.fromhex(
+    "ffd8ffe000104a46494600010100000100010000ffdb004300100b0c0e0c0a100e0d0e1211101318281a181616183123"
+    "251d283a333d3c3933383740485c4e404457453738506d51575f626768673e4d71797064785c656763ffc0000b080009"
+    "001001011100ffc40014000100000000000000000000000000000000ffc4001410010000000000000000000000000000"
+    "0000ffda0008010100003f0000ffd9"
+)
+
+
+def put_snapshot(base_url: str, request_id: str, body: bytes = TINY_JPEG,
+                 content_type: str = "image/jpeg") -> int:
+    """PUT /snapshots/{request_id}; returns the HTTP status, -1 if the request itself failed
+    (blocking; run it in a thread)."""
+    req = urllib.request.Request(f"{base_url}/snapshots/{request_id}", data=body, method="PUT",
+                                 headers={"Content-Type": content_type})
+    try:
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            return resp.status
+    except urllib.error.HTTPError as exc:
+        return exc.code
+    except (urllib.error.URLError, OSError):
+        return -1
 
 
 def hello(node_id: str, label: str, v: str = "1.0") -> dict[str, Any]:
@@ -63,6 +91,7 @@ def capabilities_report() -> dict[str, Any]:
         "audio_inputs": [{"id": "builtin_mic", "name": "iPhone Microphone"}],
         "device_clock": "host_time",
         "timestamp_source": "capture_session_clock",
+        "snapshot_source": "video_data_output",
     }
 
 
@@ -89,6 +118,8 @@ class FakeCamera:
         self.zoom = 1.0
         self.locks: dict[str, bool] = {}
         self.received: list[dict[str, Any]] = []
+        self.snapshots: list[str] = []  # request_ids asked for
+        self.upload_statuses: list[int] = []
 
     def recording_state(self) -> dict[str, Any]:
         if self.recording is None:
@@ -153,6 +184,9 @@ class FakeCamera:
             ended = _frame("part.ended", session_id=r["session_id"], segment_index=r["segment_index"],
                            part=r["part"], filename=r["filename"], end_device_ns=end, bytes=nbytes)
             return [ended, _frame("reply", ok=True) | {"id": mid}]
+        if mtype == "snapshot.request":
+            self.snapshots.append(msg["request_id"])
+            return [_frame("reply", ok=True) | {"id": mid}]
         return []  # unknown frames are ignored, like the phone
 
     def local_zoom(self, zoom: float) -> dict[str, Any]:
@@ -161,8 +195,19 @@ class FakeCamera:
         return _frame("settings.changed", changes={"zoom": zoom}, source="local")
 
 
-async def serve_commands(ws: Any, camera: FakeCamera) -> None:
-    """Answer hub commands until the socket closes."""
+async def serve_commands(ws: Any, camera: FakeCamera, http_base: str | None = None) -> None:
+    """Answer hub commands until the socket closes. Snapshots are uploaded to http_base
+    (default: http://<the socket's peer>), after the reply, like the phone."""
+    if http_base is None:
+        host, port = ws.remote_address[:2]
+        http_base = f"http://[{host}]:{port}" if ":" in host else f"http://{host}:{port}"
+    uploads: set[asyncio.Task[None]] = set()
+
+    async def upload(request_id: str) -> None:
+        status = await asyncio.to_thread(put_snapshot, http_base, request_id)
+        camera.upload_statuses.append(status)
+        print("-> PUT /snapshots/", request_id, status)
+
     try:
         async for raw in ws:
             msg = json.loads(raw)
@@ -170,6 +215,11 @@ async def serve_commands(ws: Any, camera: FakeCamera) -> None:
             for out in answers:
                 await ws.send(json.dumps(out))
             print("<-", msg.get("type"), "->", ", ".join(a["type"] for a in answers) or "(no answer)")
+            if msg.get("type") == "snapshot.request" and answers and answers[0]["type"] == "reply" \
+                    and "snapshot.upload" not in camera.silent:
+                task = asyncio.create_task(upload(msg["request_id"]))
+                uploads.add(task)
+                task.add_done_callback(uploads.discard)
     except ConnectionClosed:
         pass
 

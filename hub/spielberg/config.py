@@ -22,6 +22,9 @@ default_session_dir = "~/Videos/spielberg"
 
 # Seconds the hub waits for a phone to answer a command before reporting DEVICE_OFFLINE.
 command_timeout_s = 10
+
+# Seconds get_snapshot waits for a phone to upload its JPEG before reporting DEVICE_OFFLINE.
+snapshot_timeout_s = 5
 """
 
 
@@ -31,6 +34,7 @@ class HubConfig:
     mcp_port: int = 8766
     default_session_dir: Path = Path("~/Videos/spielberg").expanduser()
     command_timeout_s: float = 10.0
+    snapshot_timeout_s: float = 5.0
     path: Path | None = None
 
 
@@ -56,16 +60,22 @@ def load_config(path: Path | None = None) -> HubConfig:
     session_dir = data.get("default_session_dir", "~/Videos/spielberg")
     if not isinstance(session_dir, str):
         raise ValueError(f"{path}: default_session_dir must be a string")
-    timeout = data.get("command_timeout_s", defaults.command_timeout_s)
-    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not math.isfinite(timeout) or timeout <= 0:
-        raise ValueError(f"{path}: command_timeout_s must be a positive number")
+    timeout = _seconds(data.get("command_timeout_s", defaults.command_timeout_s), path, "command_timeout_s")
+    snapshot_timeout = _seconds(data.get("snapshot_timeout_s", defaults.snapshot_timeout_s), path, "snapshot_timeout_s")
     return HubConfig(
         node_port=node_port,
         mcp_port=mcp_port,
         default_session_dir=Path(session_dir).expanduser(),
-        command_timeout_s=float(timeout),
+        command_timeout_s=timeout,
+        snapshot_timeout_s=snapshot_timeout,
         path=path,
     )
+
+
+def _seconds(value: object, path: Path, name: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value <= 0:
+        raise ValueError(f"{path}: {name} must be a positive number")
+    return float(value)
 
 
 def _port(value: object, name: str) -> int:

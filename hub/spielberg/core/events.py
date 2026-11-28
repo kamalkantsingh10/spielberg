@@ -27,6 +27,8 @@ SETTINGS_CHANGED = "settings.changed"
 RECORD_AUTO_STOP = "record.auto_stop"
 RECORD_STRAY_STOP = "record.stray_stop"
 MANIFEST_WRITE_FAILED = "manifest.write_failed"
+SNAPSHOT_TAKEN = "snapshot.taken"
+SNAPSHOT_FAILED = "snapshot.failed"
 
 
 @dataclass(frozen=True)

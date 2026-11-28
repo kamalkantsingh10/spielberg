@@ -18,12 +18,13 @@ enum Capabilities {
     static func reportBody(device: AVCaptureDevice,
                            movieOutput: AVCaptureMovieFileOutput,
                            zoomStops: [CGFloat],
-                           maxZoom: CGFloat) -> [String: Any] {
+                           maxZoom: CGFloat,
+                           snapshotSource: String? = nil) -> [String: Any] {
         let switchOvers = device.virtualDeviceSwitchOverVideoZoomFactors.map { CGFloat($0.doubleValue) }
         let reference = max(switchOvers.first ?? 1, 0.01)
         func user(_ factor: CGFloat) -> Double { round2(Double(factor / reference)) }
 
-        return [
+        var body: [String: Any] = [
             "model": machineModel(),
             "lenses": lenses(device: device, switchOvers: switchOvers, user: user),
             "zoom": [
@@ -37,6 +38,8 @@ enum Capabilities {
             "device_clock": "host_time",
             "timestamp_source": "capture_session_clock",
         ]
+        if let snapshotSource { body["snapshot_source"] = snapshotSource }
+        return body
     }
 
     /// `utsname.machine`, e.g. `iPhone18,1`.

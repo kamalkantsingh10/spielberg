@@ -24,6 +24,7 @@ from .config import HubConfig
 from .core.events import Event, EventLog
 from .core.registry import DeviceRegistry
 from .core.session import SessionService
+from .core.snapshots import SnapshotService
 
 log = logging.getLogger("spielberg.hub")
 event_log = logging.getLogger("spielberg.events")
@@ -69,8 +70,12 @@ class Hub:
             scheduler=AsyncioScheduler(),
             default_folder=str(self.config.default_session_dir),
         )
+        self.snapshots = SnapshotService(
+            self.clock, self.events, self.registry, link=self.nodes, timeout_s=self.config.snapshot_timeout_s
+        )
+        self.nodes.snapshots = self.snapshots
         self.node_app = Starlette(routes=self.nodes.routes())
-        self.mcp = build_mcp(self.registry, self.events, self.sessions)
+        self.mcp = build_mcp(self.registry, self.events, self.sessions, self.snapshots)
         self.mcp_app = build_mcp_app(self.mcp)
         common = dict(log_config=None, lifespan="auto", ws="websockets-sansio", timeout_graceful_shutdown=3)
         self.node_server = _Server(

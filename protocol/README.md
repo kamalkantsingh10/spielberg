@@ -16,6 +16,7 @@ the same change as every implementation it affects.
 | `messages/record.start.schema.json` | hub -> node: `{session_id, segment_index, filename}`; the node records exactly that file |
 | `messages/record.stop.schema.json` | hub -> node: `{session_id}`; ok if not recording; a different session's (orphan) recording is stopped too |
 | `messages/reply.schema.json` | node -> hub: `{ok: true, applied?}` under the command's `id`; `applied` = the camera.configure values in effect |
+| `messages/snapshot.request.schema.json` | hub -> node: `{request_id, max_width?, quality?}`; reply at once, then `PUT /snapshots/{request_id}` with the JPEG (`http.md`) |
 | `messages/settings.changed.schema.json` | node -> hub: `{changes, source: "local", age_ms?}` when settings change on the phone itself (zoom taps) |
 | `messages/part.started.schema.json` | node -> hub: `{session_id, segment_index, part, filename, start_device_ns?, age_ms?}` |
 | `messages/part.ended.schema.json` | node -> hub: `{session_id, segment_index, part, filename, bytes, end_device_ns?, age_ms?}` |
@@ -98,6 +99,20 @@ before sending it (`configure_camera` tool), and the node checks again.
 {"v":"1.0","type":"camera.configure","id":"c5","locks":{"focus":true}}
 {"v":"1.0","type":"reply","id":"c5","ok":true,"applied":{"locks":{"focus":true}}}
 {"v":"1.0","type":"settings.changed","id":"e3","changes":{"zoom":2},"source":"local"}
+```
+
+### Snapshots (`snapshot.request`)
+
+The agent's `get_snapshot` sends `snapshot.request {request_id, max_width, quality}` (request_id
+a fresh UUIDv4; `max_width` 160 to 1920, default 640; `quality` 0.3 to 0.95, default 0.7). The
+node answers `reply {ok: true}` at once (or `error`, e.g. `INVALID_STATE` "camera not ready"),
+then uploads one JPEG with `PUT /snapshots/{request_id}` (`http.md`). It works idle or recording
+and never disturbs the recording. The capabilities report may name the frame source as
+`snapshot_source` (`video_data_output` or `photo_output`).
+
+```json
+{"v":"1.0","type":"snapshot.request","id":"c6","request_id":"3b0c6a52-0d1e-4f7e-9a51-6c2f1d8e4b10","max_width":640,"quality":0.7}
+{"v":"1.0","type":"reply","id":"c6","ok":true}
 ```
 
 `session_id` is the hub's local `YYYYMMDD-HHMMSS`, with `-2`, `-3` ... when that folder already

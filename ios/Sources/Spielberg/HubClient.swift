@@ -6,8 +6,9 @@ import UIKit
 /// The link to the Spielberg hub: finds it over mDNS (`_spielberg._tcp`), opens
 /// `ws://<host>:<port>/node`, sends `hello`, waits for `hello.ack`, then sends
 /// the `capabilities.report`. After that it runs hub commands (`camera.configure`,
-/// `record.start`, `record.stop`), answering each with `reply` or `error` under the
-/// command's id, and forwards the camera's `part.started` / `part.ended` and local
+/// `record.start`, `record.stop`, `snapshot.request`), answering each with `reply` or `error`
+/// under the command's id (a snapshot's JPEG then goes up with `PUT /snapshots/{request_id}`
+/// to the same host and port), and forwards the camera's `part.started` / `part.ended` and local
 /// `settings.changed` (zoom taps and pinches on the phone). On close or
 /// failure it reconnects with backoff (1, 2, 4… capped at 10 s). A dropped link never
 /// stops a recording (AD-13); part events from while it was down are sent on reconnect.
@@ -67,6 +68,13 @@ final class HubClient: NSObject, ObservableObject {
     private lazy var urlSession = URLSession(configuration: .default, delegate: self, delegateQueue: .main)
     private var socket: URLSessionWebSocketTask?
     private var hubHost = ""
+    /// `http://<host>:<port>` of the current socket, for snapshot uploads.
+    private var hubHTTPBase: String?
+    private lazy var uploadSession: URLSession = {
+        let config = URLSessionConfiguration.ephemeral
+        config.timeoutIntervalForRequest = 5
+        return URLSession(configuration: config)
+    }()
     private var helloID: String?
     private var handshakeDone = false
     /// True once the capabilities report went out on the current socket; commands and
@@ -260,6 +268,7 @@ final class HubClient: NSObject, ObservableObject {
             return
         }
         hubHost = host
+        hubHTTPBase = "http://\(urlHost):\(port)"
         handshakeDone = false
         helloID = nil
         lastError = nil
@@ -352,7 +361,7 @@ final class HubClient: NSObject, ObservableObject {
         case "hello.ack" where !handshakeDone && frame["id"] as? String == helloID:
             handshakeDone = true
             sendCapabilities(on: task)
-        case "camera.configure", "record.start", "record.stop":
+        case "camera.configure", "record.start", "record.stop", "snapshot.request":
             guard reportSent, let id = frame["id"] as? String else { break }
             runCommand(type, id: id, frame: frame, on: task)
         case "error":
@@ -417,9 +426,48 @@ final class HubClient: NSObject, ObservableObject {
                 return done(.unsupported("record.stop needs session_id"))
             }
             camera.stopRecording(sessionID: sessionID, completion: done)
+        case "snapshot.request":
+            guard let requestID = frame["request_id"] as? String, UUID(uuidString: requestID) != nil else {
+                return done(.unsupported("snapshot.request needs a request_id"))
+            }
+            let maxWidth = min(max((frame["max_width"] as? NSNumber)?.intValue ?? 640, 160), 1920)
+            let quality = min(max((frame["quality"] as? NSNumber)?.doubleValue ?? 0.7, 0.3), 0.95)
+            if let reason = camera.snapshotUnavailableReason { return done(.invalidState(reason)) }
+            guard let base = hubHTTPBase, let url = URL(string: "\(base)/snapshots/\(requestID)") else {
+                return done(.invalidState("no hub address"))
+            }
+            // Reply first (the hub is waiting for the upload, not for this), then capture and PUT.
+            done(nil)
+            camera.captureSnapshot(maxWidth: maxWidth, quality: quality) { [weak self] data, reason in
+                guard let self else { return }
+                guard let data else {
+                    self.lastError = "snapshot failed: \(reason ?? "unknown")"
+                    return
+                }
+                self.uploadSnapshot(data, to: url)
+            }
         default:
             break
         }
+    }
+
+    /// `PUT /snapshots/{request_id}` with `Content-Type: image/jpeg` (protocol/http.md).
+    private func uploadSnapshot(_ jpeg: Data, to url: URL) {
+        var request = URLRequest(url: url)
+        request.httpMethod = "PUT"
+        request.setValue("image/jpeg", forHTTPHeaderField: "Content-Type")
+        uploadSession.uploadTask(with: request, from: jpeg) { [weak self] _, response, error in
+            let status = (response as? HTTPURLResponse)?.statusCode
+            DispatchQueue.main.async {
+                if let error {
+                    self?.lastError = "snapshot upload failed: \(error.localizedDescription)"
+                } else if status != 204 {
+                    self?.lastError = "snapshot upload: HTTP \(status ?? 0)"
+                } else if self?.lastError?.hasPrefix("snapshot") == true {
+                    self?.lastError = nil  // a good upload clears an earlier snapshot failure
+                }
+            }
+        }.resume()
     }
 
     /// `reply {ok:true, applied?}` or `error {code, message}`, carrying the command's id.

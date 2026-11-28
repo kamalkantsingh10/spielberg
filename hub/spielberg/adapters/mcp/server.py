@@ -6,7 +6,7 @@ import json
 from collections.abc import Awaitable
 from typing import Any, TypeVar
 
-from mcp.server.mcpserver import MCPServer
+from mcp.server.mcpserver import Image, MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from starlette.applications import Starlette
 
@@ -16,6 +16,7 @@ from ...core.errors import HubError
 from ...core.events import EventLog
 from ...core.registry import DeviceRegistry
 from ...core.session import DEFAULT_PLANNED_DURATION_S, SessionService
+from ...core.snapshots import DEFAULT_MAX_WIDTH, DEFAULT_QUALITY, SnapshotService
 
 T = TypeVar("T")
 
@@ -34,7 +35,9 @@ async def _run(op: Awaitable[T]) -> T:
 MCP_HOST = "127.0.0.1"  # never configurable: the agent side is local only
 
 
-def build_mcp(registry: DeviceRegistry, events: EventLog, sessions: SessionService) -> MCPServer:
+def build_mcp(
+    registry: DeviceRegistry, events: EventLog, sessions: SessionService, snapshots: SnapshotService
+) -> MCPServer:
     mcp = MCPServer(
         name="spielberg-hub",
         version=__version__,
@@ -44,7 +47,7 @@ def build_mcp(registry: DeviceRegistry, events: EventLog, sessions: SessionServi
             "with the last seq you saw to follow what happens. A session goes create_session -> "
             "start_recording(name=...) / stop_recording (any number of short named clips) -> add_marker while recording -> "
             "end_session. configure_camera changes lens, zoom (with a speed) and locks on one camera, "
-            "also mid-recording. Devices are named by label (e.g. iphone17). Multi-device calls return one "
+            "also mid-recording; get_snapshot shows you the framing (a low-res JPEG), idle or recording. Devices are named by label (e.g. iphone17). Multi-device calls return one "
             "result per device, [{device, ok} | {device, error}]. Errors are {code, message, device?}."
         ),
     )
@@ -150,12 +153,31 @@ def build_mcp(registry: DeviceRegistry, events: EventLog, sessions: SessionServi
             width=width, height=height, fps=fps, codec=codec,
         ))
 
+    @mcp.tool(structured_output=False)
+    async def get_snapshot(
+        device: str, max_width: int = DEFAULT_MAX_WIDTH, quality: float = DEFAULT_QUALITY
+    ) -> list[Any]:
+        """One low-res JPEG of what the camera (device = label) sees right now: the recording's
+        orientation and zoom. Works idle or recording and never disturbs the clip.
+
+        max_width: 160-1920 px (default 640), aspect ratio kept. quality: JPEG quality 0.3-0.95
+        (default 0.7). Returns the image plus JSON {device, width, height, bytes, hub_ns, zoom,
+        settings}; zoom is the commanded zoom (during a ramp the frame may lag). Not saved to disk.
+        Errors: DEVICE_OFFLINE (unknown, offline, disconnected, or "snapshot timed out"),
+        UNSUPPORTED (bad argument), INVALID_STATE (the phone's camera isn't ready).
+        """
+        snap = await _run(snapshots.get_snapshot(device, max_width, quality))
+        return [Image(data=snap.jpeg, format="jpeg"), json.dumps(snap.meta())]
+
     @mcp.tool()
     def get_status() -> dict[str, Any]:
         """Session state, live set, current segment, manifest write errors, and each device's
         connection, recording state (from the node's part events) and current settings
-        (format, zoom, locks)."""
-        return sessions.status()
+        (format, zoom, locks), plus last_snapshot {hub_ns, width, height} (no image) or null."""
+        status = sessions.status()
+        for d in status["devices"]:
+            d["last_snapshot"] = snapshots.last_snapshot(d["node_id"])
+        return status
 
     return mcp
 

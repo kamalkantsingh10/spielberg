@@ -5,7 +5,7 @@ and the cameraman agent drives (MCP over Streamable HTTP on `127.0.0.1`). It adv
 itself over mDNS as `_spielberg._tcp`. The wire contract lives in [`../protocol/`](../protocol/).
 
 Layout: `spielberg/core/` is the pure core (registry, event log, session state machine and
-session model in `session.py`; no I/O), `spielberg/adapters/` holds everything that touches the outside world, `spielberg/app.py`
+session model in `session.py`, snapshot requests in `snapshots.py`; no I/O), `spielberg/adapters/` holds everything that touches the outside world, `spielberg/app.py`
 wires them together.
 
 ## Run it in the foreground
@@ -19,10 +19,11 @@ On first start it writes `~/.config/spielberg/hub.toml` with the defaults:
 
 | Key | Default | Meaning |
 | --- | --- | --- |
-| `node_port` | `8765` | LAN port for phones (`ws://<hub>:8765/node`, later the upload routes) |
+| `node_port` | `8765` | LAN port for phones (`ws://<hub>:8765/node`, `PUT /snapshots/{id}`, later the clip uploads) |
 | `mcp_port` | `8766` | MCP for the agent: `http://127.0.0.1:8766/mcp` (loopback only, by design) |
 | `default_session_dir` | `~/Videos/spielberg` | Where keypad-started sessions go (later stories) |
 | `command_timeout_s` | `10` | How long the hub waits for a phone to answer a command before `DEVICE_OFFLINE` |
+| `snapshot_timeout_s` | `5` | How long `get_snapshot` waits for the phone's JPEG upload before `DEVICE_OFFLINE` "snapshot timed out" |
 
 Logs are JSON lines on stdout. Flags: `--config PATH`, `--no-mdns`.
 
@@ -62,7 +63,8 @@ claude mcp add --transport http spielberg http://127.0.0.1:8766/mcp
 | `add_marker(text)` | `{text, hub_ns}`, only while `recording` |
 | `end_session()` | Stops every live camera, then `ended`. From `armed` it cancels the session (no clips) |
 | `configure_camera(device, lens=None, zoom=None, zoom_duration_s=1.0, focus_lock=None, exposure_lock=None, white_balance_lock=None, width=None, height=None, fps=None, codec=None)` | Lens, zoom, locks and/or format on one camera; only the fields given change. `lens` is a lens id from the report (= zoom to its `zoom_factor`); `zoom` is in user units (0.5 = ultra-wide, 1 = wide); lens or zoom, not both. `zoom_duration_s` is how long the move takes (0 = instant, max 30). Locks: `true` locks, `false` = continuous auto. The format is all four fields or none. Checked against the report first (`UNSUPPORTED`, nothing sent); a format change while that camera records is `INVALID_STATE`. Lens, zoom and locks work mid-recording. Returns `{device, ok, applied}` and records the change in the manifest's `settings_changes` (with a session) and as event `settings.changed` |
-| `get_status()` | Session state, live set, segment, `manifest_error`, and each device's connection, current clip and settings (format, zoom, locks) |
+| `get_snapshot(device, max_width=640, quality=0.7)` | One low-res JPEG of what that camera sees (the clip's orientation and zoom), idle or recording, without disturbing the clip. `max_width` 160-1920, `quality` 0.3-0.95. Returns MCP image content (`image/jpeg`) plus text JSON `{device, width, height, bytes, hub_ns, zoom, settings}`; `zoom` is the commanded zoom (during a ramp the frame may lag). Kept in memory only (latest per device, cleared on disconnect), never written to disk; events `snapshot.taken` (no image data) and `snapshot.failed` (`reason`: `timeout`, `refused`, `disconnected`, `rejected_upload` with `status`). Errors: `DEVICE_OFFLINE` (unknown/offline device, a disconnect while waiting, or no upload within `snapshot_timeout_s`: "snapshot timed out"), `UNSUPPORTED` (bad argument), `INVALID_STATE` (the phone's camera isn't ready) |
+| `get_status()` | Session state, live set, segment, `manifest_error`, and each device's connection, current clip, settings (format, zoom, locks) and `last_snapshot` `{hub_ns, width, height}` (or null) |
 
 Session calls queue on one lock (they never interleave or fail for being busy), and the
 per-device commands inside a call run concurrently. A camera that ends its clip by itself
@@ -95,8 +97,17 @@ uv run python tools/camera_demo.py                     # --device iphone17 by de
 Zoom changes made on the phone itself (zoom-stop taps, pinch) arrive as `settings.changed`
 with `source: "local"` and land in `settings_changes` too.
 
+Check framing with snapshots (Story 1.6): one idle, then three during a 10 s clip (one after a
+zoom to 2x); saves the JPEGs and checks the clip stayed one continuous file:
+
+```sh
+uv run python tools/snapshot_demo.py                   # --device iphone17, JPEGs into ./snapshots
+uv run python tools/snapshot_demo.py --device fake17 --out /tmp/snaps
+```
+
 The fake node answers commands like a phone: `--refuse record.start` makes it reply with an
-error, `--silent record.start` makes it never answer (the hub times out).
+error, `--silent record.start` makes it never answer (the hub times out). It answers
+`snapshot.request` with a tiny 16x9 JPEG; `--silent snapshot.upload` replies but never uploads.
 
 ## Install as a user service
 
@@ -133,8 +144,11 @@ uv run pytest -q
 
 Core unit tests (state machine, registry and reconnect, event log, session model with live
 set, clip names, markers, wrong-state errors, cancel and auto-stop, configure_camera
-validation and settings state, the no-I/O import check) plus integration tests that start the app on free ports: the handshake matrix, and the
+validation and settings state, snapshot request bookkeeping (single use, expiry) and upload
+checks, the no-I/O import check) plus integration tests that start the app on free ports: the handshake matrix, and the
 session matrix with fake nodes (happy path, unknown device, refusal, timeout, auto-stop,
-cancel), and configure_camera mid-recording (lens, zoom, lock, refused 1080p, local zoom),
+cancel), configure_camera mid-recording (lens, zoom, lock, refused 1080p, local zoom), and the
+snapshot matrix (idle, mid-recording with one clip, offline, timeout + late 404, bad uploads
+404/404/415/413, concurrent),
 checking `manifest.json` and `clips.csv` in a temp folder. `pyproject.toml` disables the ROS pytest plugins that
 leak in from `/opt/ros` on `PYTHONPATH`.

@@ -96,6 +96,7 @@ class DeviceRegistry:
         self.hub_version = hub_version
         self._node_event_sink: Callable[[Device, dict[str, Any]], None] | None = None
         self._node_ready_sink: Callable[[Device], None] | None = None
+        self._node_disconnect_sinks: list[Callable[[Device], None]] = []
 
     def set_node_event_sink(self, sink: Callable[[Device, dict[str, Any]], None]) -> None:
         """Where post-handshake node facts (part.started / part.ended / settings.changed) go: the session core."""
@@ -104,6 +105,10 @@ class DeviceRegistry:
     def set_node_ready_sink(self, sink: Callable[[Device], None]) -> None:
         """Called after every completed handshake (hello + capabilities.report)."""
         self._node_ready_sink = sink
+
+    def add_node_disconnect_sink(self, sink: Callable[[Device], None]) -> None:
+        """Called when a device's live connection closes (not for a superseded socket)."""
+        self._node_disconnect_sinks.append(sink)
 
     def connected(self) -> list[Device]:
         return [d for d in self._devices.values() if d.connected]
@@ -182,6 +187,10 @@ class DeviceRegistry:
         self._events.append(
             ev.NODE_DISCONNECTED, node_id=node_id, label=label, reason=reason, superseded=superseded
         )
+        if owns_entry:
+            assert device is not None
+            for sink in self._node_disconnect_sinks:
+                sink(device)
 
     def _node_event(self, node_id: str, msg: dict[str, Any]) -> None:
         device = self._devices[node_id]

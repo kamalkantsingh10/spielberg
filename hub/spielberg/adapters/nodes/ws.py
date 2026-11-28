@@ -11,11 +11,14 @@ import uuid
 from dataclasses import dataclass, field
 from typing import Any
 
-from starlette.routing import WebSocketRoute
+from starlette.requests import Request
+from starlette.responses import Response
+from starlette.routing import Route, WebSocketRoute
 from starlette.websockets import WebSocket, WebSocketDisconnect
 
 from ...core.errors import DEVICE_OFFLINE, UNSUPPORTED, HubError
 from ...core.registry import PROTOCOL_VERSION, REPLY_TYPES, DeviceRegistry, NodeConnection, Phase, check_major
+from ...core.snapshots import MAX_BYTES, TOO_LARGE, SnapshotService
 from ..protocol_schemas import ProtocolSchemas
 
 log = logging.getLogger("spielberg.nodes")
@@ -23,6 +26,8 @@ log = logging.getLogger("spielberg.nodes")
 # WebSocket close codes: 1002 protocol error, 1003 unsupported data.
 CLOSE_PROTOCOL_ERROR = 1002
 DEFAULT_COMMAND_TIMEOUT_S = 10.0
+# An over-size snapshot upload is read and discarded up to this much, then the connection drops.
+DRAIN_LIMIT = 16 * 1024 * 1024
 
 
 @dataclass
@@ -50,9 +55,52 @@ class NodeEndpoint:
         self.command_timeout_s = command_timeout_s
         self._links: dict[str, _Link] = {}
         self._pending: dict[str, _Pending] = {}
+        self.snapshots: SnapshotService | None = None  # set by the composition root
 
-    def routes(self) -> list[WebSocketRoute]:
-        return [WebSocketRoute("/node", self.handle)]
+    def routes(self) -> list[WebSocketRoute | Route]:
+        return [
+            WebSocketRoute("/node", self.handle),
+            Route("/snapshots/{request_id}", self.put_snapshot, methods=["PUT"]),
+        ]
+
+    # --- HTTP: PUT /snapshots/{request_id} (protocol/http.md) -------------------------------
+
+    async def put_snapshot(self, request: Request) -> Response:
+        request_id = request.path_params["request_id"]
+        peer = f"{request.client.host}:{request.client.port}" if request.client else None
+        status = await self._read_snapshot(request, request_id)
+        if status == 204:
+            log.info("snapshot uploaded", extra={"peer": peer, "request_id": request_id})
+        else:
+            log.warning("snapshot upload rejected", extra={"peer": peer, "request_id": request_id, "status": status})
+        return Response(status_code=status)
+
+    async def _read_snapshot(self, request: Request, request_id: str) -> int:
+        svc = self.snapshots
+        if svc is None:
+            return 404
+        early = svc.check_upload(request_id, request.headers.get("content-type"))
+        if early is not None:
+            return early
+        length = request.headers.get("content-length")
+        too_large = length is not None and length.isdigit() and int(length) > MAX_BYTES
+        body = bytearray()
+        drained = 0
+        async for chunk in request.stream():
+            if too_large:
+                # Drain (bounded) so the client reads the 413 instead of a reset connection.
+                drained += len(chunk)
+                if drained > DRAIN_LIMIT:
+                    break
+                continue
+            body += chunk
+            if len(body) > MAX_BYTES:
+                too_large = True
+                drained = len(body)
+                body.clear()
+        if too_large:
+            return svc.rejected(request_id, TOO_LARGE)
+        return svc.deliver(request_id, request.headers.get("content-type"), bytes(body))
 
     # --- NodeLink port ------------------------------------------------------------------------
 

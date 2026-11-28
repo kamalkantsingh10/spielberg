@@ -1,0 +1,22 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://spielberg.local/protocol/messages/snapshot.request.schema.json",
+  "title": "snapshot.request (hub -> node)",
+  "description": "Ask for one low-res JPEG of the current camera view (what the clip sees: same orientation and zoom), idle or recording, without disturbing the recording. The node answers reply {ok:true} at once (error if it can't capture), then uploads the JPEG with PUT http://<hub>:<node_port>/snapshots/{request_id} (see http.md). Scaled to max_width, aspect ratio kept; never upscaled past the frame.",
+  "allOf": [{ "$ref": "envelope.schema.json" }],
+  "type": "object",
+  "required": ["v", "type", "id", "request_id"],
+  "additionalProperties": false,
+  "properties": {
+    "v": true,
+    "type": { "const": "snapshot.request" },
+    "id": true,
+    "request_id": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+      "description": "UUIDv4 the hub issued; the upload path. Accepted once, until the hub's snapshot timeout."
+    },
+    "max_width": { "type": "integer", "minimum": 160, "maximum": 1920, "default": 640 },
+    "quality": { "type": "number", "minimum": 0.3, "maximum": 0.95, "default": 0.7, "description": "JPEG quality (0-1 scale)." }
+  }
+}
