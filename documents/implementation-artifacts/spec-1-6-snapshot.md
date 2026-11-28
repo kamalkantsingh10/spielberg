@@ -2,7 +2,7 @@
 title: 'Story 1.6: The agent checks framing with a snapshot'
 type: 'feature'
 created: '2026-11-28'
-status: 'in-review'
+status: 'done'
 route: 'dispatch'
 review_loop_iteration: 0
 baseline_commit: '51da49ac45e9f606f13a656d83ffe6c5cadff7f8'

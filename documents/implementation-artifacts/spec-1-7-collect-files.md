@@ -2,7 +2,7 @@
 title: 'Story 1.7: The session ends as one folder with clips and a manifest'
 type: 'feature'
 created: '2026-11-28'
-status: 'in-review'
+status: 'done'
 route: 'dispatch'
 review_loop_iteration: 0
 baseline_commit: '73d96cf901f5d53c75f28fab0fc878456bf3b120'

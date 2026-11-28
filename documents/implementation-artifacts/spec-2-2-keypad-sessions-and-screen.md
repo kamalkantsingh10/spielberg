@@ -2,7 +2,7 @@
 title: 'Stories 2.2 + 2.3: the keypad runs the shoot, and a key records the screen'
 type: 'feature'
 created: '2026-11-28'
-status: 'in-review'
+status: 'done'
 route: 'dispatch'
 review_loop_iteration: 0
 baseline_commit: '00ede354bf2251ef5142de2e00643d11ddb53bcf'
