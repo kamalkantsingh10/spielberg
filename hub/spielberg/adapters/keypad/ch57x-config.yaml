@@ -1,0 +1,36 @@
+# ch57x-keyboard-tool config for the Spielberg keypad: the CH57x 3 keys + 1 clickable knob pad
+# with LED backlight (USB 1189:8890, model ch57x-2).
+# Tool and file format: https://github.com/kriomant/ch57x-keyboard-tool (example-mapping.yaml);
+# the README lists this pad as "3x1 with 1 knob".
+#
+# Every action is an F13-F18 key, which no app uses, so a keystroke that ever escapes the hub's
+# evdev grab is harmless. The hub maps them in hub.toml [keypad.map]:
+#   key 1      F13 -> primary      start / pause / resume
+#   key 2      F14 -> key2         action from [keypad.actions] (proposal: screen toggle)
+#   key 3      F15 -> key3         action from [keypad.actions] (proposal: marker)
+#   knob press F16 -> knob_press   single press: logged only; double press (400 ms) -> end
+#   knob ccw   F17 -> knob_left    logged only, bursts coalesced
+#   knob cw    F18 -> knob_right   logged only, bursts coalesced
+#
+# Orientation "normal" = keys on the left, knob on the right; rows/columns are counted that way.
+# One layer: the pad doesn't need layer switching.
+#
+#   ch57x-keyboard-tool validate ch57x-config.yaml
+#   ch57x-keyboard-tool upload ch57x-config.yaml   # the EEPROM wears out: upload once
+#   ch57x-keyboard-tool led 1                      # LED: mode 1, fixed ("steady on"), no effects
+#
+# The LED is not part of this file: for 0x8890 the tool sets it with the separate `led <mode>`
+# command (its README: "Set the LED to the first mode (likely 'Steady on')"). If mode 1 is not
+# calm on this pad, try another mode number (the tool sends it raw; 0 is likely off).
+model: ch57x-2
+orientation: normal
+rows: 1
+columns: 3
+knobs: 1
+layers:
+  - buttons:
+      - ["f13", "f14", "f15"]
+    knobs:
+      - ccw: "f17"
+        press: "f16"
+        cw: "f18"

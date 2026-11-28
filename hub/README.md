@@ -98,6 +98,129 @@ with `source: "local"` and land in `settings_changes` too.
 The fake node answers commands like a phone: `--refuse record.start` makes it reply with an
 error, `--silent record.start` makes it never answer (the hub times out).
 
+## Python venv: system `gi` for the screen recorder
+
+GStreamer and Gio come from the system PyGObject (`python3-gi`, `gir1.2-gstreamer-1.0`), which
+pip can't install. The hub's uv venv therefore sees system site-packages. This is how the venv
+was made (do the same once in the main checkout; an existing `.venv` without the flag must be
+recreated):
+
+```sh
+cd hub
+rm -rf .venv
+env -u PYTHONPATH uv venv --system-site-packages --python /usr/bin/python3.12
+env -u PYTHONPATH uv sync          # keeps include-system-site-packages = true in .venv/pyvenv.cfg
+```
+
+Always run with `env -u PYTHONPATH` so the ROS paths from `/opt/ros` don't leak in. Packages
+in the venv still win over system ones. Only `spielberg/adapters/screen/recorder.py` imports
+`gi`; the rest of the hub and the tests run without it (the gi test is skipped if it's missing).
+System packages the recorder uses: `gstreamer1.0-pipewire` (`pipewiresrc`),
+`gstreamer1.0-plugins-bad` (`vah264enc`/`vah265enc`/`vapostproc`), `gstreamer1.0-libav`
+(`avenc_aac`), `gstreamer1.0-pulseaudio` (`pulsesrc`).
+
+## Keypad (Epic 2 groundwork, not wired into the session yet)
+
+The pad is the CH57x macro pad with **3 keys and 1 clickable knob** (LED backlight), USB
+`1189:8890`. It exposes three event nodes (two keyboard, one mouse); the hub grabs **all** of
+them exclusively with python-evdev, so no keystroke reaches the focused app.
+
+| On the pad | Sends | Reported button | Meaning (decided in Story 2.2) |
+| --- | --- | --- | --- |
+| key 1 | F13 | `primary` | start / pause / resume |
+| key 2 | F14 | `key2` | `[keypad.actions]`, proposal `screen` (screen toggle) |
+| key 3 | F15 | `key3` | `[keypad.actions]`, proposal `marker` |
+| knob press, twice within 400 ms | F16 F16 | `end` | end the session |
+| knob press, once | F16 | `knob_press` | logged only (emitted after the 400 ms window) |
+| knob turn left / right | F17 / F18 | `knob_left` / `knob_right` | logged only; detents < 150 ms apart arrive as one event with `count` |
+
+Only key-downs count (key-up and autorepeat are ignored). Each press is
+`KeyPress(button, hub_ns, count)`; the pad appearing or disappearing is
+`KeypadConnection(connected, hub_ns, detail)`. The device is polled every second, so an unplug
+and replug is re-grabbed automatically.
+
+### 1. Program the pad (once)
+
+Install [`ch57x-keyboard-tool`](https://github.com/kriomant/ch57x-keyboard-tool) (prebuilt
+release or `cargo install ch57x-keyboard-tool`), plug the pad in by USB, then:
+
+```sh
+ch57x-keyboard-tool validate spielberg/adapters/keypad/ch57x-config.yaml
+ch57x-keyboard-tool upload   spielberg/adapters/keypad/ch57x-config.yaml
+ch57x-keyboard-tool led 1     # LED: mode 1, fixed ("steady on"); try another number if it isn't calm
+```
+
+The pad's EEPROM wears out with writes, so upload once. Without the udev rule below the tool
+needs `sudo`.
+
+### 2. Install the udev rule (once)
+
+You're not in the `input` group, so reading the pad needs a rule that gives the logged-in user
+access (`TAG+="uaccess"`) to its input nodes, plus its hidraw and USB nodes for the tool:
+
+```sh
+hub/setup/install-udev.sh        # prints hub/udev/70-spielberg-keypad.rules, installs it with sudo
+```
+
+Then unplug and replug the pad.
+
+### 3. Try it
+
+```sh
+env -u PYTHONPATH uv run python tools/keypad_probe.py
+```
+
+It prints the matching nodes, then one JSON line per press (`{"event": "press", "button":
+"primary", "hub_ns": ..., "count": 1}`) and `connected` / `disconnected` on replug. Press each
+key and the knob: nothing must type into the focused window. Without the rule it prints a
+`disconnected` event naming the udev rule.
+
+`hub.toml` (all optional; defaults shown in the generated file):
+
+```toml
+[keypad]
+vid = "1189"
+pid = "8890"
+knob_debounce_s = 0.15
+double_press_ms = 400
+[keypad.map]          # evdev key name -> button
+KEY_F13 = "primary"
+KEY_F14 = "key2"
+KEY_F15 = "key3"
+KEY_F16 = "knob_press"
+KEY_F17 = "knob_left"
+KEY_F18 = "knob_right"
+[keypad.actions]      # key2, key3, knob_press, knob_left, knob_right -> "screen", "marker" or "none"
+key2 = "screen"
+key3 = "marker"
+```
+
+## Screen recorder (Epic 2 groundwork, not wired into the session yet)
+
+Records the primary monitor with no dialog through the Mutter ScreenCast D-Bus API
+(`CreateSession` → `RecordMonitor("", cursor embedded)` → `Start` → `PipeWireStreamAdded`), into
+`pipewiresrc` → `videorate` (constant 30 fps; `keepalive-time` repeats frames on a static
+screen) → `vapostproc` → `vah264enc` (or `vah265enc`) → `splitmuxsink`, with the default
+PulseAudio/PipeWire source (`pulsesrc` → `avenc_aac`, or `opusenc` for mkv) in the same file.
+Files are `<basename>_01.mp4`, `_02`, ... split every `part_max_s` (default 600 s).
+
+The pipeline runs on the system monotonic clock with a base time the adapter sets itself, so
+each part's start and end are `base_time + running time` = hub `CLOCK_MONOTONIC` ns, the same
+timebase as everything else (AD-7). It needs the graphical session's D-Bus (run from your
+desktop session or the user service).
+
+```sh
+env -u PYTHONPATH uv run python tools/screen_probe.py --seconds 20 --out /tmp/x            # one part
+env -u PYTHONPATH uv run python tools/screen_probe.py --seconds 20 --part-max 8 --out /tmp/x  # three parts
+```
+
+It prints each part (index, file, base time, start/end hub ns, gap to the previous part) and
+its `ffprobe` result (resolution, frame rates, frame count, audio track). Expect 3840x2160 h264
+at `30/1`, about 47 Mbit/s at the encoder's default rate control.
+
+`hub.toml`: `[screen] part_max_s = 600`, `codec = "h264"` (or `"h265"`), `container = "mp4"` (or
+`"mkv"`), `audio = true`. There is no MCP tool for the screen (AD-2: keypad only).
+
 ## Install as a user service
 
 The unit assumes the repo is at `~/Documents/backyardbotics/spielberg` and uv at
@@ -128,8 +251,14 @@ Narrow the source range to your home subnet.
 ## Tests
 
 ```sh
-uv run pytest -q
+env -u PYTHONPATH uv run pytest -q
+SPIELBERG_SCREEN_TEST=1 env -u PYTHONPATH uv run pytest -q tests/test_screen_parts.py   # also records 3 s of screen
 ```
+
+Keypad and screen tests (`test_keypad_mapping.py`, `test_screen_parts.py`) cover key mapping,
+key-down and repeat filtering, knob coalescing and double press, replug state, part names and
+part timing, and the `[keypad]`/`[screen]` config. The real-pad grab test skips unless the pad is
+plugged in and readable; the real recording test only runs with `SPIELBERG_SCREEN_TEST=1`.
 
 Core unit tests (state machine, registry and reconnect, event log, session model with live
 set, clip names, markers, wrong-state errors, cancel and auto-stop, configure_camera

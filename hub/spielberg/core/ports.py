@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
+from dataclasses import dataclass
 from datetime import datetime
-from typing import Any, Protocol
+from typing import Any, Literal, Protocol
 
 
 class Clock(Protocol):
@@ -59,3 +60,83 @@ class Scheduler(Protocol):
     """Runs a coroutine function after a delay (the timer lives in the adapter; the core decides)."""
 
     def call_later(self, delay_s: float, fn: Callable[[], Awaitable[None]]) -> Cancellable: ...
+
+
+# --- Epic 2: keypad and screen recorder (not wired into the session core yet) -------------------
+
+# What the pad reports. The meaning is the session's business (Story 2.2): `primary` is
+# start/pause/resume on one key, `end` is a double press of the knob, key2/key3 get their action
+# from hub.toml [keypad.actions]; knob_press and the knob turns are logged only for now.
+Button = Literal["primary", "key2", "key3", "knob_press", "end", "knob_left", "knob_right"]
+BUTTONS: tuple[Button, ...] = ("primary", "key2", "key3", "knob_press", "end", "knob_left", "knob_right")
+KNOB_TURNS: tuple[Button, ...] = ("knob_left", "knob_right")
+
+
+@dataclass(frozen=True)
+class KeyPress:
+    """One press on the keypad, mapped to a button (key-up and autorepeat never arrive).
+
+    Knob turns are coalesced: a burst of detents in one direction arrives as one KeyPress with
+    `count` detents, stamped at the first detent. Everything else has count 1.
+    """
+
+    button: Button
+    hub_ns: int
+    count: int = 1
+
+
+@dataclass(frozen=True)
+class KeypadConnection:
+    """The keypad appeared (every event node of it grabbed) or disappeared."""
+
+    connected: bool
+    hub_ns: int
+    detail: str = ""
+
+
+class Keypad(Protocol):
+    """The exclusive USB keypad (AD-2): one ordered stream of presses and connection changes."""
+
+    def events(self) -> AsyncIterator[KeyPress | KeypadConnection]:
+        """Yields KeyPress and KeypadConnection in arrival order until close()."""
+        ...
+
+    async def close(self) -> None:
+        """Ungrab every node and end the events() iterator."""
+        ...
+
+
+@dataclass(frozen=True)
+class ScreenPart:
+    """One file of a screen recording. Times are hub monotonic ns (AD-7): the pipeline runs on
+    CLOCK_MONOTONIC, so start/end are base_time_ns plus the part's running time."""
+
+    index: int  # 1-based, the NN in the file name
+    filename: str  # basename only, e.g. "screen_01.mp4"
+    base_time_ns: int  # the pipeline's GStreamer base time
+    start_hub_ns: int
+    end_hub_ns: int | None = None  # None while the part is still being written
+
+
+class ScreenRecorderError(Exception):
+    """The screen cast or the recording pipeline failed."""
+
+
+class ScreenRecorder(Protocol):
+    """Records the primary monitor plus default audio into <output_dir>/<basename>_<NN>.<ext>."""
+
+    async def start(
+        self,
+        output_dir: str,
+        basename: str,
+        part_max_s: float,
+        on_part: Callable[[ScreenPart], None] | None = None,
+    ) -> ScreenPart:
+        """Start recording and return the first part (end_hub_ns None). on_part runs on the
+        caller's event loop each time a part closes, with end_hub_ns set. Raises
+        ScreenRecorderError if the screen cast or the pipeline cannot start."""
+        ...
+
+    async def stop(self) -> list[ScreenPart]:
+        """Close the current part cleanly and return every part of this recording, all closed."""
+        ...
