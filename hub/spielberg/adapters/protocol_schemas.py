@@ -42,6 +42,9 @@ class ProtocolSchemas:
                 msg_type = name.removesuffix(".schema.json")
                 self._validators[msg_type] = Draft202012Validator(schema, registry=registry)
         self._envelope = self._validators.pop("envelope")
+        manifest = json.loads((self.dir / "manifest.schema.json").read_text())
+        Draft202012Validator.check_schema(manifest)
+        self._manifest = Draft202012Validator(manifest, registry=registry)
 
     @property
     def message_types(self) -> list[str]:
@@ -60,6 +63,14 @@ class ProtocolSchemas:
         if validator is None:
             raise HubError(UNSUPPORTED, f"unknown message type {msg_type!r}")
         self._raise_first(validator, msg, msg_type)
+
+    def validate_manifest(self, manifest: dict[str, Any]) -> None:
+        """Raise ValueError naming the first violation of protocol/manifest.schema.json."""
+        errors = sorted(self._manifest.iter_errors(manifest), key=lambda e: list(e.absolute_path))
+        if errors:
+            e = errors[0]
+            where = "/".join(str(p) for p in e.absolute_path) or "(root)"
+            raise ValueError(f"manifest schema violation at {where}: {e.message}")
 
     @staticmethod
     def _raise_first(validator: Draft202012Validator, msg: Any, what: str) -> None:

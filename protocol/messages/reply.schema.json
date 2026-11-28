@@ -1,0 +1,16 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://spielberg.local/protocol/messages/reply.schema.json",
+  "title": "reply (node -> hub)",
+  "description": "Success answer to a hub command; carries the command's id. A failure is an error message with the command's id instead.",
+  "allOf": [{ "$ref": "envelope.schema.json" }],
+  "type": "object",
+  "required": ["v", "type", "id", "ok"],
+  "additionalProperties": false,
+  "properties": {
+    "v": true,
+    "type": { "const": "reply" },
+    "id": true,
+    "ok": { "const": true }
+  }
+}

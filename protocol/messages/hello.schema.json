@@ -30,7 +30,7 @@
       "additionalProperties": false,
       "properties": {
         "recording": { "type": "boolean" },
-        "session_id": { "type": ["string", "null"], "pattern": "^[0-9]{8}-[0-9]{6}$" },
+        "session_id": { "type": ["string", "null"], "pattern": "^[0-9]{8}-[0-9]{6}(-[0-9]+)?$" },
         "segment_index": { "type": ["integer", "null"], "minimum": 1 },
         "part": { "type": ["integer", "null"], "minimum": 1 }
       }

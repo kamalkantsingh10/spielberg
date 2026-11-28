@@ -11,7 +11,14 @@ the same change as every implementation it affects.
 | `messages/hello.schema.json` | First frame, node -> hub |
 | `messages/hello.ack.schema.json` | Hub's reply to a valid hello |
 | `messages/capabilities.report.schema.json` | Second frame, node -> hub: what the hardware really does |
-| `messages/error.schema.json` | Error reply, wraps the AD-10 shape |
+| `messages/error.schema.json` | Error reply, wraps the AD-10 shape. Also a node's failure answer to a command (same `id`) |
+| `messages/camera.configure.schema.json` | hub -> node: `{width, height, fps, codec}`; `UNSUPPORTED` outside the report, `INVALID_STATE` while recording |
+| `messages/record.start.schema.json` | hub -> node: `{session_id, segment_index, filename}`; the node records exactly that file |
+| `messages/record.stop.schema.json` | hub -> node: `{session_id}`; ok if not recording; a different session's (orphan) recording is stopped too |
+| `messages/reply.schema.json` | node -> hub: `{ok: true}` under the command's `id` |
+| `messages/part.started.schema.json` | node -> hub: `{session_id, segment_index, part, filename, start_device_ns?, age_ms?}` |
+| `messages/part.ended.schema.json` | node -> hub: `{session_id, segment_index, part, filename, bytes, end_device_ns?, age_ms?}` |
+| `manifest.schema.json` | `manifest.json` in each session folder: session, devices by `node_id`, state history, segments -> parts (named clips), markers |
 | `errors.json` | The AD-10 error object `{code, message, device?}` and the list of codes |
 | `http.md` | HTTP routes for binaries (snapshots, clip uploads) |
 | `examples/` | Example frames, e.g. the real iPhone 17 Pro `capabilities.report` captured from the phone on 2026-11-28 (schema-tested in `hub/tests/`) |
@@ -39,10 +46,58 @@ Message file names are `<type>.schema.json`.
 - JSON fields are snake_case; types are dotted `noun.verb`; times are int64 `*_hub_ns` /
   `*_device_ns`.
 
+## Commands and node events
+
+After the handshake the hub sends commands on the same socket. The node answers each one with
+`reply {ok: true}` or `error {code, message}`, carrying the command's `id`. The hub waits
+`command_timeout_s` (hub.toml, default 10 s); no answer counts as `DEVICE_OFFLINE`, and a late
+answer is logged as `node.reply_unmatched`. Node events (`part.started`, `part.ended`) carry
+their own fresh `id`.
+
+- `record.start` / `record.stop`: the node sends `part.started` (or `part.ended`) first, then
+  the `reply`. A node that loses the link keeps recording (AD-13) and sends any part events it
+  missed after it reconnects, each with `age_ms` (milliseconds between the event and sending
+  it); the hub dates the event `age_ms` before its arrival. A `part.started` the hub didn't ask
+  for (after a timed-out start, or after the session ended) gets a `record.stop`. `hello.recording_state` carries `session_id`, `segment_index` and
+  `part` while recording.
+- **Clip names:** the hub chooses every file name: `<name>_<label>_<NN>.<ext>`, where `name` is
+  the sanitised clip name from `start_recording` (lower-case `[a-z0-9-]`, up to 40 characters)
+  and `NN` counts up from `01` per (name, label) within the session, e.g.
+  `test-shot_iphone17_01.mov`. The node uses the name as is (the iOS app stores it in
+  `Documents/<session_id>/`). A node that has to split a clip appends `_p2`, `_p3` and reports
+  `part` 2, 3. Segment numbers are hub-internal: they appear in the manifest, not in file names.
+- **Timing is the hub's clock only.** A part starts at the `hub_ns` when `part.started` arrives
+  and ends at the `hub_ns` when `part.ended` arrives (`start_hub_ns` / `end_hub_ns` in the
+  manifest, plus `start_wall` / `end_wall` in local ISO-8601). `start_device_ns` /
+  `end_device_ns` are optional raw node values (iOS: host time) and nothing depends on them.
+
+`session_id` is the hub's local `YYYYMMDD-HHMMSS`, with `-2`, `-3` ... when that folder already
+exists (a new session in the same second).
+
+## Session folder
+
+`<folder>/<session_id>/` holds `manifest.json` and `clips.csv`, both rewritten atomically
+(temp file + rename) after every change. `clips.csv` has one row per clip file:
+`name,camera,file,start_wall,end_wall,duration_s,start_hub_ns,end_hub_ns` (the end fields are
+empty while it is recording).
+
 ## Example handshake
 
 ```json
 {"v":"1.0","type":"hello","id":"1","node_id":"6f1c2a9e-3b7d-4c2e-9a1f-0d5e8b7c4a21","label":"iphone17","app_version":"0.1.0","recording_state":{"recording":false}}
 {"v":"1.0","type":"hello.ack","id":"1","hub_version":"0.1.0","hub_ns":123456789}
 {"v":"1.0","type":"capabilities.report","id":"2","model":"iPhone18,1","lenses":[...],"zoom":{"min":0.5,"max":8,"stops":[0.5,1,2,4,8]},"formats":[...],"locks":["focus","exposure","white_balance"],"audio_inputs":[...],"device_clock":"host_time","timestamp_source":"capture_session_clock"}
+```
+
+## Example recording
+
+```json
+{"v":"1.0","type":"camera.configure","id":"c1","width":3840,"height":2160,"fps":30,"codec":"hevc"}
+{"v":"1.0","type":"reply","id":"c1","ok":true}
+{"v":"1.0","type":"record.start","id":"c2","session_id":"20261128-140322","segment_index":1,"filename":"test-shot_iphone17_01.mov"}
+{"v":"1.0","type":"part.started","id":"e1","session_id":"20261128-140322","segment_index":1,"part":1,"filename":"test-shot_iphone17_01.mov","start_device_ns":912345678901}
+{"v":"1.0","type":"reply","id":"c2","ok":true}
+{"v":"1.0","type":"record.stop","id":"c3","session_id":"20261128-140322"}
+{"v":"1.0","type":"part.ended","id":"e2","session_id":"20261128-140322","segment_index":1,"part":1,"filename":"test-shot_iphone17_01.mov","end_device_ns":922345678901,"bytes":61234567}
+{"v":"1.0","type":"reply","id":"c3","ok":true}
 ```

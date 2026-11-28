@@ -18,9 +18,12 @@ from .adapters.discovery import Advertiser
 from .adapters.mcp.server import MCP_HOST, build_mcp, build_mcp_app
 from .adapters.nodes.ws import NodeEndpoint
 from .adapters.protocol_schemas import ProtocolSchemas
+from .adapters.scheduler import AsyncioScheduler
+from .adapters.storage.manifest import FileStorage
 from .config import HubConfig
 from .core.events import Event, EventLog
 from .core.registry import DeviceRegistry
+from .core.session import SessionService
 
 log = logging.getLogger("spielberg.hub")
 event_log = logging.getLogger("spielberg.events")
@@ -59,9 +62,15 @@ class Hub:
         self.events = EventLog(self.clock, on_append=_log_event)
         self.registry = DeviceRegistry(self.clock, self.events, hub_version=__version__)
         self.schemas = ProtocolSchemas()
-        self.nodes = NodeEndpoint(self.registry, self.schemas)
+        self.nodes = NodeEndpoint(self.registry, self.schemas, command_timeout_s=self.config.command_timeout_s)
+        self.storage = FileStorage(self.schemas)
+        self.sessions = SessionService(
+            self.clock, self.clock, self.events, self.registry, link=self.nodes, storage=self.storage,
+            scheduler=AsyncioScheduler(),
+            default_folder=str(self.config.default_session_dir),
+        )
         self.node_app = Starlette(routes=self.nodes.routes())
-        self.mcp = build_mcp(self.registry, self.events)
+        self.mcp = build_mcp(self.registry, self.events, self.sessions)
         self.mcp_app = build_mcp_app(self.mcp)
         common = dict(log_config=None, lifespan="auto", ws="websockets-sansio", timeout_graceful_shutdown=3)
         self.node_server = _Server(

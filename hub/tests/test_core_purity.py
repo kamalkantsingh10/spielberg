@@ -5,9 +5,10 @@ import sys
 from pathlib import Path
 
 CORE = Path(__file__).resolve().parents[1] / "spielberg" / "core"
-# Stdlib modules that would let the core do I/O or run servers.
+# Stdlib modules that would let the core do I/O or run servers. asyncio is allowed: the session
+# model uses gather and Lock for concurrency only; all I/O still goes through core/ports.py.
 FORBIDDEN_STDLIB = {
-    "asyncio", "socket", "ssl", "selectors", "subprocess", "threading", "multiprocessing",
+    "socket", "ssl", "selectors", "subprocess", "threading", "multiprocessing",
     "os", "io", "pathlib", "shutil", "tempfile", "http", "urllib", "logging", "signal", "time",
 }
 

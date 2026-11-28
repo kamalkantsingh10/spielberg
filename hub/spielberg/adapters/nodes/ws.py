@@ -1,37 +1,113 @@
-"""Node link: Starlette WebSocket at /node. Decodes and validates frames, feeds the core."""
+"""Node link: Starlette WebSocket at /node. Decodes and validates frames, feeds the core, and
+implements the NodeLink port: hub -> node commands with replies correlated by id (AD-4)."""
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import json
 import logging
+import uuid
+from dataclasses import dataclass, field
 from typing import Any
 
 from starlette.routing import WebSocketRoute
 from starlette.websockets import WebSocket, WebSocketDisconnect
 
-from ...core.errors import UNSUPPORTED, HubError
-from ...core.registry import PROTOCOL_VERSION, DeviceRegistry, check_major
+from ...core.errors import DEVICE_OFFLINE, UNSUPPORTED, HubError
+from ...core.registry import PROTOCOL_VERSION, REPLY_TYPES, DeviceRegistry, NodeConnection, Phase, check_major
 from ..protocol_schemas import ProtocolSchemas
 
 log = logging.getLogger("spielberg.nodes")
 
 # WebSocket close codes: 1002 protocol error, 1003 unsupported data.
 CLOSE_PROTOCOL_ERROR = 1002
+DEFAULT_COMMAND_TIMEOUT_S = 10.0
+
+
+@dataclass
+class _Link:
+    """The socket that currently owns a node_id."""
+
+    token: int
+    ws: WebSocket
+    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+
+
+@dataclass
+class _Pending:
+    node_id: str
+    token: int
+    future: asyncio.Future[dict[str, Any]]
 
 
 class NodeEndpoint:
-    def __init__(self, registry: DeviceRegistry, schemas: ProtocolSchemas) -> None:
+    def __init__(
+        self, registry: DeviceRegistry, schemas: ProtocolSchemas, command_timeout_s: float = DEFAULT_COMMAND_TIMEOUT_S
+    ) -> None:
         self.registry = registry
         self.schemas = schemas
+        self.command_timeout_s = command_timeout_s
+        self._links: dict[str, _Link] = {}
+        self._pending: dict[str, _Pending] = {}
 
     def routes(self) -> list[WebSocketRoute]:
         return [WebSocketRoute("/node", self.handle)]
+
+    # --- NodeLink port ------------------------------------------------------------------------
+
+    async def command(self, node_id: str, msg: dict[str, Any]) -> dict[str, Any]:
+        link = self._links.get(node_id)
+        if link is None:
+            raise HubError(DEVICE_OFFLINE, "not connected")
+        msg_id = str(uuid.uuid4())
+        frame = {"v": PROTOCOL_VERSION, "id": msg_id, **msg}
+        future: asyncio.Future[dict[str, Any]] = asyncio.get_running_loop().create_future()
+        self._pending[msg_id] = _Pending(node_id, link.token, future)
+        try:
+            try:
+                await self._send(link.ws, frame, link.lock)
+            except (WebSocketDisconnect, RuntimeError, OSError) as exc:
+                raise HubError(DEVICE_OFFLINE, f"send failed: {exc!r}") from None
+            try:
+                answer = await asyncio.wait_for(future, self.command_timeout_s)
+            except TimeoutError:
+                log.warning("command timed out", extra={"node_id": node_id, "command": msg.get("type"), "id": msg_id})
+                raise HubError(
+                    DEVICE_OFFLINE, f"no answer to {msg.get('type')} within {self.command_timeout_s:g} s"
+                ) from None
+        finally:
+            self._pending.pop(msg_id, None)
+        if answer["type"] == "error":
+            err = answer["error"]
+            raise HubError(err["code"], err["message"], err.get("device"))
+        return answer
+
+    def _route_answer(self, conn: NodeConnection, msg: dict[str, Any]) -> bool:
+        """Hand a reply/error to the command waiting for it. False if none is (late or unknown)."""
+        pending = self._pending.get(msg["id"]) if isinstance(msg.get("id"), str) else None
+        if pending is None or pending.token != conn.token or pending.future.done():
+            return False
+        pending.future.set_result(msg)
+        return True
+
+    def _link_closed(self, conn: NodeConnection) -> None:
+        node_id = conn.node_id
+        if node_id is not None:
+            link = self._links.get(node_id)
+            if link is not None and link.token == conn.token:
+                del self._links[node_id]
+        for pending in self._pending.values():
+            if pending.token == conn.token and not pending.future.done():
+                pending.future.set_exception(HubError(DEVICE_OFFLINE, "link lost before the node answered"))
+
+    # --- socket loop --------------------------------------------------------------------------
 
     async def handle(self, ws: WebSocket) -> None:
         await ws.accept()
         peer = f"{ws.client.host}:{ws.client.port}" if ws.client else None
         conn = self.registry.open_connection(peer)
+        lock = asyncio.Lock()
         log.info("node socket opened", extra={"peer": peer})
         reason = "socket closed"
         try:
@@ -48,9 +124,15 @@ class NodeEndpoint:
                     self.schemas.validate_envelope(msg)
                     check_major(msg["v"])
                     self.schemas.validate(msg)
+                    if conn.phase is Phase.READY and msg["type"] in REPLY_TYPES and self._route_answer(conn, msg):
+                        continue
                     reply = conn.on_frame(msg)
                     if reply is not None:
-                        await self._send(ws, reply)
+                        await self._send(ws, reply, lock)
+                    if conn.phase is Phase.READY and conn.node_id is not None:
+                        link = self._links.get(conn.node_id)
+                        if link is None or link.token != conn.token:
+                            self._links[conn.node_id] = _Link(conn.token, ws, lock)
                 except HubError as err:
                     conn.reject(err)
                     log.warning(
@@ -59,13 +141,14 @@ class NodeEndpoint:
                     )
                     # The peer may already be gone; the rejection is recorded either way.
                     with contextlib.suppress(WebSocketDisconnect, RuntimeError):
-                        await self._send(ws, self._error(msg_id, err))
+                        await self._send(ws, self._error(msg_id, err), lock)
                         await ws.close(code=CLOSE_PROTOCOL_ERROR, reason=err.code)
                     reason = f"rejected: {err.message}"
                     break
         except WebSocketDisconnect as exc:
             reason = f"socket closed (code {exc.code})"
         finally:
+            self._link_closed(conn)
             conn.closed(reason)
             log.info("node socket closed", extra={"peer": peer, "node_id": conn.node_id, "reason": reason})
 
@@ -86,6 +169,7 @@ class NodeEndpoint:
     def _error(msg_id: str | None, err: HubError) -> dict[str, Any]:
         return {"v": PROTOCOL_VERSION, "type": "error", "id": msg_id, "error": err.to_dict()}
 
-    async def _send(self, ws: WebSocket, msg: dict[str, Any]) -> None:
+    async def _send(self, ws: WebSocket, msg: dict[str, Any], lock: asyncio.Lock) -> None:
         self.schemas.validate(msg)  # the hub's own frames must pass protocol/ too
-        await ws.send_text(json.dumps(msg, separators=(",", ":")))
+        async with lock:
+            await ws.send_text(json.dumps(msg, separators=(",", ":")))

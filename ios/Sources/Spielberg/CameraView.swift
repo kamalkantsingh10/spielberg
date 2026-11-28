@@ -1,7 +1,8 @@
 import SwiftUI
 
-/// Minimal recording screen: preview, Record, lens toggle, pinch-zoom, status,
-/// hub connection state and the device label.
+/// Recording screen: preview, hub connection state, recording status (recording
+/// is driven by the hub only; there is no local Record button), zoom stops,
+/// pinch-zoom and the device label.
 struct CameraView: View {
     @ObservedObject var hub: HubClient
     @StateObject private var camera = CameraController()
@@ -38,7 +39,7 @@ struct CameraView: View {
             Button("Save") { labelError = hub.setLabel(labelDraft) }
             Button("Cancel", role: .cancel) {}
         } message: {
-            Text("The name the hub knows this phone by (used in session file names from Story 1.4). a-z, 0-9, _ and -, up to 32 characters.")
+            Text("The name the hub knows this phone by (used in clip file names). a-z, 0-9, _ and -, up to 32 characters.")
         }
         .statusBarHidden()
     }
@@ -73,17 +74,13 @@ struct CameraView: View {
 
             Spacer()
 
-            elapsed
+            recordingStatus
 
-            zoomStopButtons
-
-            HStack(spacing: 32) {
-                Color.clear.frame(width: 72, height: 1)
-                recordButton
+            HStack(spacing: 12) {
+                zoomStopButtons
                 Text(zoomText)
                     .font(.callout.monospacedDigit())
                     .foregroundStyle(.white)
-                    .frame(width: 72)
             }
         }
         .padding()
@@ -139,41 +136,37 @@ struct CameraView: View {
         }
     }
 
+    /// `● REC <clip> mm:ss` while the hub has this camera recording, otherwise `idle`.
     @ViewBuilder
-    private var elapsed: some View {
-        if case let .recording(since) = camera.recordingState {
+    private var recordingStatus: some View {
+        switch camera.recordingState {
+        case let .recording(since, clip):
             TimelineView(.periodic(from: since, by: 1)) { context in
-                Text(Self.format(context.date.timeIntervalSince(since)))
-                    .font(.title3.monospacedDigit().weight(.semibold))
+                Text("● REC \(clip) \(Self.format(context.date.timeIntervalSince(since)))")
+                    .font(.callout.monospacedDigit().weight(.semibold))
                     .foregroundStyle(.white)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.6)
                     .padding(.horizontal, 10)
                     .padding(.vertical, 4)
                     .background(.red, in: Capsule())
             }
+        case .starting:
+            statusCapsule("● starting…")
+        case .stopping:
+            statusCapsule("■ stopping…")
+        case .idle:
+            statusCapsule("idle")
         }
     }
 
-    private var recordButton: some View {
-        Button {
-            camera.toggleRecording()
-        } label: {
-            ZStack {
-                Circle()
-                    .strokeBorder(.white, lineWidth: 4)
-                    .frame(width: 76, height: 76)
-                if camera.isRecordingActive {
-                    RoundedRectangle(cornerRadius: 6)
-                        .fill(.red)
-                        .frame(width: 30, height: 30)
-                } else {
-                    Circle()
-                        .fill(.red)
-                        .frame(width: 60, height: 60)
-                }
-            }
-        }
-        .disabled(camera.recordingState == .starting || camera.recordingState == .stopping)
-        .accessibilityLabel(camera.isRecordingActive ? "Stop recording" : "Record")
+    private func statusCapsule(_ text: String) -> some View {
+        Text(text)
+            .font(.callout.monospacedDigit())
+            .foregroundStyle(.white)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 4)
+            .background(.black.opacity(0.5), in: Capsule())
     }
 
     /// Index of the stop nearest the current zoom (highlighted).

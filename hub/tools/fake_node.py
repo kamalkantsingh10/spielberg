@@ -5,6 +5,11 @@
     uv run python tools/fake_node.py --discover         # find the hub via mDNS instead of --url
     uv run python tools/fake_node.py --bad-major        # hello with v "2.0" -> UNSUPPORTED
     uv run python tools/fake_node.py --bad-frame        # non-JSON first frame -> UNSUPPORTED
+    uv run python tools/fake_node.py --refuse record.start   # answer that command with an error
+    uv run python tools/fake_node.py --silent record.start   # never answer it (hub times out)
+
+After the handshake it answers camera.configure, record.start and record.stop like a phone
+(part.started / part.ended, using the exact file name the hub sends in record.start).
 """
 
 from __future__ import annotations
@@ -60,6 +65,95 @@ def capabilities_report() -> dict[str, Any]:
     }
 
 
+def _frame(type: str, **fields: Any) -> dict[str, Any]:
+    return {"v": "1.0", "type": type, "id": str(uuid.uuid4()), **fields}
+
+
+def _error(msg_id: str, code: str, message: str) -> dict[str, Any]:
+    return {"v": "1.0", "type": "error", "id": msg_id, "error": {"code": code, "message": message}}
+
+
+class FakeCamera:
+    """Answers hub commands the way the iOS node does. Holds only what it records right now."""
+
+    BYTES_PER_S = 6_000_000  # ~50 Mbit/s, roughly 4K HEVC
+
+    def __init__(self, label: str, refuse: set[str] | None = None, silent: set[str] | None = None) -> None:
+        self.label = label
+        self.refuse = refuse or set()
+        self.silent = silent or set()
+        self.recording: dict[str, Any] | None = None
+        self.files: set[tuple[str, str]] = set()  # (session_id, filename): the per-session folders
+        self.configured: dict[str, Any] | None = None
+        self.received: list[dict[str, Any]] = []
+
+    def recording_state(self) -> dict[str, Any]:
+        if self.recording is None:
+            return {"recording": False}
+        r = self.recording
+        return {"recording": True, "session_id": r["session_id"], "segment_index": r["segment_index"], "part": r["part"]}
+
+    def answer(self, msg: dict[str, Any]) -> list[dict[str, Any]]:
+        """Frames to send back for one hub command, in order."""
+        self.received.append(msg)
+        mtype, mid = msg["type"], msg["id"]
+        if mtype in self.silent:
+            return []
+        if mtype in self.refuse:
+            return [_error(mid, "UNSUPPORTED", f"{self.label} refuses {mtype} (--refuse)")]
+        if mtype == "camera.configure":
+            if self.recording is not None:
+                return [_error(mid, "INVALID_STATE", "cannot change the format while recording")]
+            caps = capabilities_report()
+            ok = any(
+                f["width"] == msg["width"] and f["height"] == msg["height"]
+                and msg["fps"] in f["fps"] and msg["codec"] in f["codecs"]
+                for f in caps["formats"]
+            )
+            if not ok:
+                return [_error(mid, "UNSUPPORTED", "format is not in the capabilities report")]
+            self.configured = {k: msg[k] for k in ("width", "height", "fps", "codec")}
+            return [_frame("reply", ok=True) | {"id": mid}]
+        if mtype == "record.start":
+            if self.recording is not None:
+                return [_error(mid, "INVALID_STATE", "already recording")]
+            seg, part, name = msg["segment_index"], 1, msg["filename"]
+            if (msg["session_id"], name) in self.files:
+                return [_error(mid, "INVALID_STATE", f"{name} already exists")]
+            self.files.add((msg["session_id"], name))
+            start = time.monotonic_ns()
+            self.recording = {"session_id": msg["session_id"], "segment_index": seg, "part": part,
+                              "filename": name, "start_device_ns": start}
+            started = _frame("part.started", session_id=msg["session_id"], segment_index=seg, part=part,
+                             filename=name, start_device_ns=start)
+            return [started, _frame("reply", ok=True) | {"id": mid}]
+        if mtype == "record.stop":
+            r = self.recording
+            if r is None:
+                return [_frame("reply", ok=True) | {"id": mid}]
+            # A different session_id is an orphan (hub restart / new session): stopped anyway.
+            self.recording = None
+            end = time.monotonic_ns()
+            nbytes = int((end - r["start_device_ns"]) / 1e9 * self.BYTES_PER_S)
+            ended = _frame("part.ended", session_id=r["session_id"], segment_index=r["segment_index"],
+                           part=r["part"], filename=r["filename"], end_device_ns=end, bytes=nbytes)
+            return [ended, _frame("reply", ok=True) | {"id": mid}]
+        return []  # unknown frames are ignored, like the phone
+
+
+async def serve_commands(ws: Any, camera: FakeCamera) -> None:
+    """Answer hub commands until the socket closes."""
+    try:
+        async for raw in ws:
+            msg = json.loads(raw)
+            answers = camera.answer(msg)
+            for out in answers:
+                await ws.send(json.dumps(out))
+            print("<-", msg.get("type"), "->", ", ".join(a["type"] for a in answers) or "(no answer)")
+    except ConnectionClosed:
+        pass
+
+
 def discover_url(timeout: float = 5.0) -> str:
     from zeroconf import ServiceBrowser, ServiceStateChange, Zeroconf
 
@@ -106,9 +200,10 @@ async def run(args: argparse.Namespace, url: str) -> int:
         print("-> capabilities.report sent; registered with the hub")
         if args.once:
             return 0
-        print("staying connected; Ctrl-C to disconnect")
+        print("staying connected, answering commands; Ctrl-C to disconnect")
+        camera = FakeCamera(args.label, refuse=set(args.refuse), silent=set(args.silent))
         try:
-            await ws.wait_closed()
+            await serve_commands(ws, camera)
         except asyncio.CancelledError:
             pass
     return 0
@@ -121,6 +216,8 @@ def main() -> None:
     p.add_argument("--node-id", default=DEFAULT_NODE_ID)
     p.add_argument("--label", default="fake17")
     p.add_argument("--once", action="store_true", help="disconnect after the handshake")
+    p.add_argument("--refuse", action="append", default=[], metavar="TYPE", help="answer this command with an error")
+    p.add_argument("--silent", action="append", default=[], metavar="TYPE", help="never answer this command")
     bad = p.add_mutually_exclusive_group()
     bad.add_argument("--bad-major", action="store_true", help="send hello with v 2.0")
     bad.add_argument("--bad-frame", action="store_true", help="send a non-JSON first frame")

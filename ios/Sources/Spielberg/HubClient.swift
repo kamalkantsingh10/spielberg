@@ -5,8 +5,11 @@ import UIKit
 
 /// The link to the Spielberg hub: finds it over mDNS (`_spielberg._tcp`), opens
 /// `ws://<host>:<port>/node`, sends `hello`, waits for `hello.ack`, then sends
-/// the `capabilities.report`. On close or failure it reconnects with backoff
-/// (1, 2, 4… capped at 10 s). It never touches the camera or a recording (AD-13).
+/// the `capabilities.report`. After that it runs hub commands (`camera.configure`,
+/// `record.start`, `record.stop`), answering each with `reply` or `error` under the
+/// command's id, and forwards the camera's `part.started` / `part.ended`. On close or
+/// failure it reconnects with backoff (1, 2, 4… capped at 10 s). A dropped link never
+/// stops a recording (AD-13); part events from while it was down are sent on reconnect.
 ///
 /// Threading: everything runs on the main queue (browser, resolver and
 /// URLSession delegate callbacks are all delivered there).
@@ -19,7 +22,11 @@ final class HubClient: NSObject, ObservableObject {
         case permissionDenied
     }
 
-    @Published private(set) var status: Status = .waitingForCamera
+    @Published private(set) var status: Status = .waitingForCamera {
+        didSet {
+            if case .connected = status { camera?.setHubConnected(true) } else { camera?.setHubConnected(false) }
+        }
+    }
     /// Last hub `error` frame ("CODE: message") or link failure; cleared when a new socket opens.
     @Published private(set) var lastError: String?
     /// Keychain problem with the node id (e.g. "identity not saved: -25300"); stays until fixed.
@@ -61,6 +68,16 @@ final class HubClient: NSObject, ObservableObject {
     private var hubHost = ""
     private var helloID: String?
     private var handshakeDone = false
+    /// True once the capabilities report went out on the current socket; commands and
+    /// node events are only exchanged after that.
+    private var reportSent = false
+    /// Part events that couldn't be sent (link down); flushed after the next report.
+    private struct PendingEvent {
+        let frame: [String: Any]
+        let at: TimeInterval // ProcessInfo.systemUptime when the event happened
+    }
+    private var pendingEvents: [PendingEvent] = []
+    private static let maxPendingEvents = 100
 
     private var attempt = 0
     private var retryWork: DispatchWorkItem?
@@ -75,6 +92,7 @@ final class HubClient: NSObject, ObservableObject {
         guard !started else { return }
         started = true
         self.camera = camera
+        camera.onPartEvent = { [weak self] body in self?.sendNodeEvent(body) }
         status = .searching
         loadNodeID()
         notificationToken = NotificationCenter.default.addObserver(
@@ -259,7 +277,7 @@ final class HubClient: NSObject, ObservableObject {
 
     private func sendHello(on task: URLSessionWebSocketTask) {
         guard let camera else { return }
-        camera.movieOutputIsRecording { [weak self] recording in
+        DispatchQueue.main.async { [weak self] in
             guard let self, self.socket === task, let nodeID = self.nodeID else { return }
             let id = Self.newID()
             self.helloID = id
@@ -271,7 +289,7 @@ final class HubClient: NSObject, ObservableObject {
                 "node_id": nodeID,
                 "label": self.label,
                 "app_version": appVersion.isEmpty ? "0.1.0" : appVersion,
-                "recording_state": ["recording": recording],
+                "recording_state": camera.helloRecordingState,
             ], on: task)
         }
     }
@@ -289,6 +307,8 @@ final class HubClient: NSObject, ObservableObject {
             frame["type"] = "capabilities.report"
             frame["id"] = Self.newID()
             self.send(frame, on: task)
+            self.reportSent = true
+            self.flushPendingEvents(on: task)
             self.startPing(on: task)
             // Connected (and backoff reset) only if the hub keeps the link after the
             // report; a rejected report closes it first and keeps the backoff growing.
@@ -331,6 +351,9 @@ final class HubClient: NSObject, ObservableObject {
         case "hello.ack" where !handshakeDone && frame["id"] as? String == helloID:
             handshakeDone = true
             sendCapabilities(on: task)
+        case "camera.configure", "record.start", "record.stop":
+            guard reportSent, let id = frame["id"] as? String else { break }
+            runCommand(type, id: id, frame: frame, on: task)
         case "error":
             let error = frame["error"] as? [String: Any]
             let code = error?["code"] as? String ?? "ERROR"
@@ -338,16 +361,91 @@ final class HubClient: NSObject, ObservableObject {
             lastError = "\(code): \(text)"
             linkLost()
         default:
-            break // no hub-to-phone commands yet; unknown frames are ignored
+            break // unknown frames are ignored
         }
     }
 
-    private func send(_ frame: [String: Any], on task: URLSessionWebSocketTask) {
+    // MARK: Commands & node events
+
+    private func runCommand(_ type: String, id: String, frame: [String: Any], on task: URLSessionWebSocketTask) {
+        guard let camera else { return answer(id, .invalidState("camera not ready"), on: task) }
+        let done: (CameraController.NodeError?) -> Void = { [weak self] error in self?.answer(id, error, on: task) }
+        switch type {
+        case "camera.configure":
+            guard let width = frame["width"] as? Int, let height = frame["height"] as? Int,
+                  let fps = (frame["fps"] as? NSNumber)?.doubleValue, let codec = frame["codec"] as? String else {
+                return done(.unsupported("camera.configure needs width, height, fps and codec"))
+            }
+            camera.configure(width: width, height: height, fps: fps, codec: codec, completion: done)
+        case "record.start":
+            guard let sessionID = frame["session_id"] as? String, let segment = frame["segment_index"] as? Int,
+                  let filename = frame["filename"] as? String else {
+                return done(.unsupported("record.start needs session_id, segment_index and filename"))
+            }
+            camera.startRecording(sessionID: sessionID, segment: segment, filename: filename, completion: done)
+        case "record.stop":
+            guard let sessionID = frame["session_id"] as? String else {
+                return done(.unsupported("record.stop needs session_id"))
+            }
+            camera.stopRecording(sessionID: sessionID, completion: done)
+        default:
+            break
+        }
+    }
+
+    /// `reply {ok:true}` or `error {code, message}`, carrying the command's id.
+    private func answer(_ id: String, _ error: CameraController.NodeError?, on task: URLSessionWebSocketTask) {
+        guard socket === task else { return } // the link dropped; the hub has timed this out
+        if let error {
+            lastError = "\(error.code): \(error.message)"
+            send(["v": "1.0", "type": "error", "id": id,
+                  "error": ["code": error.code, "message": error.message]], on: task)
+        } else {
+            send(["v": "1.0", "type": "reply", "id": id, "ok": true], on: task)
+        }
+    }
+
+    private func sendNodeEvent(_ body: [String: Any]) {
+        var frame = body
+        frame["v"] = "1.0"
+        frame["id"] = Self.newID()
+        let event = PendingEvent(frame: frame, at: ProcessInfo.processInfo.systemUptime)
+        if let task = socket, reportSent {
+            sendEvent(event, on: task)
+        } else {
+            queue(event)
+        }
+    }
+
+    /// Sends one node event. A queued one carries `age_ms` (time since it happened, on
+    /// the monotonic uptime clock) so the hub can date it; a send that fails re-queues it.
+    private func sendEvent(_ event: PendingEvent, on task: URLSessionWebSocketTask, stampAge: Bool = false) {
+        var frame = event.frame
+        if stampAge {
+            frame["age_ms"] = max(0, Int(((ProcessInfo.processInfo.systemUptime - event.at) * 1000).rounded()))
+        }
+        send(frame, on: task) { [weak self] in self?.queue(event) }
+    }
+
+    private func queue(_ event: PendingEvent) {
+        pendingEvents.append(event)
+        pendingEvents.sort { $0.at < $1.at }
+        if pendingEvents.count > Self.maxPendingEvents { pendingEvents.removeFirst() }
+    }
+
+    private func flushPendingEvents(on task: URLSessionWebSocketTask) {
+        let events = pendingEvents
+        pendingEvents = []
+        events.forEach { sendEvent($0, on: task, stampAge: true) }
+    }
+
+    private func send(_ frame: [String: Any], on task: URLSessionWebSocketTask, onError: (() -> Void)? = nil) {
         guard let data = try? JSONSerialization.data(withJSONObject: frame),
               let text = String(data: data, encoding: .utf8) else { return }
         task.send(.string(text)) { [weak self] error in
             guard let error else { return }
             DispatchQueue.main.async {
+                onError?()
                 guard let self, self.socket === task else { return }
                 self.lastError = "send failed: \(error.localizedDescription)"
                 self.linkLost()
@@ -403,6 +501,7 @@ final class HubClient: NSObject, ObservableObject {
         pingTimer = nil
         awaitingPong = false
         handshakeDone = false
+        reportSent = false
         helloID = nil
         let task = socket
         socket = nil

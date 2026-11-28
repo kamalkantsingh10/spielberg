@@ -12,6 +12,20 @@ NODE_CONNECTED = "node.connected"
 NODE_REJECTED = "node.rejected"
 NODE_DISCONNECTED = "node.disconnected"
 CAPABILITIES_RECEIVED = "capabilities.received"
+NODE_REPLY_UNMATCHED = "node.reply_unmatched"
+NODE_ORPHAN_RECORDING = "node.orphan_recording"
+
+SESSION_CREATED = "session.created"
+SESSION_STATE = "session.state"
+LIVE_SET = "session.live_set"
+COMMAND_RESULT = "command.result"
+PART_STARTED = "part.started"
+PART_ENDED = "part.ended"
+PART_UNMATCHED = "part.unmatched"
+MARKER_ADDED = "marker.added"
+RECORD_AUTO_STOP = "record.auto_stop"
+RECORD_STRAY_STOP = "record.stray_stop"
+MANIFEST_WRITE_FAILED = "manifest.write_failed"
 
 
 @dataclass(frozen=True)

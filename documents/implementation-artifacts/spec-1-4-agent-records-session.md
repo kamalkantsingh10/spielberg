@@ -2,7 +2,7 @@
 title: 'Story 1.4: The agent records a session on the iPhone, with markers'
 type: 'feature'
 created: '2026-11-28'
-status: 'in-progress'
+status: 'done'
 route: 'dispatch'
 review_loop_iteration: 0
 baseline_commit: 'f9029bd9369ee71112ff79944a8d20bf6f38f4d1'
@@ -97,15 +97,15 @@ context:
 ## Tasks & Acceptance
 
 **Execution:**
-- [ ] `protocol/` -- the new message schemas, `manifest.schema.json`, and an updated README.
-- [ ] `hub/spielberg/core/` -- the session model (state, live set, segments, markers, manifest model), the `NodeLink`/`Storage` ports, and the new transition.
-- [ ] `hub/spielberg/adapters/storage/manifest.py` -- validate, then write temp + `os.replace`, and create the session folder.
-- [ ] `hub/spielberg/adapters/nodes/ws.py` + `registry.py` -- command send/await with a timeout, and routing of part events.
-- [ ] `hub/spielberg/adapters/mcp/server.py` -- the six session tools plus `get_status`.
-- [ ] `hub/tools/fake_node.py` + `hub/tests/` -- core tests (state, live set, segments, markers, wrong-state errors, cancel) and an integration test that runs the I/O matrix against the fake node with a temp folder.
-- [ ] `ios/Sources/Spielberg/{HubClient,CameraController,CameraView}.swift` -- the commands, part events, AD-8 names, frame timestamps, the Record button removed, and the status line.
-- [ ] `hub/tools/session_demo.py` -- a CLI that runs create → start → 10 s → marker → stop → end against the live hub and prints the manifest (dev aid for the phone test).
-- [ ] `hub/README.md`, `ios/README.md` -- the session tools and the new screen.
+- [x] `protocol/` -- the new message schemas, `manifest.schema.json`, and an updated README.
+- [x] `hub/spielberg/core/` -- the session model (state, live set, segments, markers, manifest model), the `NodeLink`/`Storage` ports, and the new transition.
+- [x] `hub/spielberg/adapters/storage/manifest.py` -- validate, then write temp + `os.replace`, and create the session folder.
+- [x] `hub/spielberg/adapters/nodes/ws.py` + `registry.py` -- command send/await with a timeout, and routing of part events.
+- [x] `hub/spielberg/adapters/mcp/server.py` -- the six session tools plus `get_status`.
+- [x] `hub/tools/fake_node.py` + `hub/tests/` -- core tests (state, live set, segments, markers, wrong-state errors, cancel) and an integration test that runs the I/O matrix against the fake node with a temp folder.
+- [x] `ios/Sources/Spielberg/{HubClient,CameraController,CameraView}.swift` -- the commands, part events, AD-8 names, frame timestamps, the Record button removed, and the status line.
+- [x] `hub/tools/session_demo.py` -- a CLI that runs create → start → 10 s → marker → stop → end against the live hub and prints the manifest (dev aid for the phone test).
+- [x] `hub/README.md`, `ios/README.md` -- the session tools and the new screen.
 
 **Acceptance Criteria:**
 - Given the iPhone connected to the running hub, when `session_demo.py --folder ~/Videos/spielberg` runs, then the phone records for about 10 s (the status shows REC), and the manifest and `clips.csv` list `test-shot_iphone17_01.mov` with end > start hub times, and the marker.
@@ -120,9 +120,42 @@ context:
   - Frame PTS via the `startPTS` delegate where available.
   - `session_demo.py` as the phone test driver.
 
+- **On-device verification (2026-11-28):**
+  - Hub-driven `test-shot_iphone17_01.mov`: 10.28 s, 17 MB, 4K30 HEVC configured, phone started 0.23 s after the command.
+  - `auto-stop-test_iphone17_01.mov` with `duration_s=5` stopped by the hub at 5.27 s.
+  - The manifest and `clips.csv` are correct, and the marker was recorded.
+- **Review:** pass 1 led to 16 patch groups. 61 hub tests pass and the iOS build is clean.
+- **Purity rule:** `asyncio` is now allowed in the core, for gather and Lock only; I/O still goes through the ports.
+
 ## Spec Change Log
 
 ## Review Triage Log
+
+Pass 1 (BH = blind hunter, ECH = edge-case hunter, VG = verification gap):
+
+| Finding | Verdict | Route |
+|---|---|---|
+| Self-ended part leaves the device live; status lies (ECH, VG) | medium | Patch |
+| start on an already-live device says ok and does nothing (ECH) | medium | Patch |
+| devices=[] opens an empty segment (ECH) | low | Patch (direct) |
+| Auto-stop not retried after a failure (ECH) | medium | Patch |
+| Late part.started after end, so the phone records forever (ECH) | medium | Patch |
+| Commands run one device after another; `_exclusive` lockout (BH x2) | medium | Patch (gather + Lock) |
+| Orphan recording after a hub restart can't be stopped (BH) | medium | Patch (hub stop without a session match; node stops on mismatch) |
+| Queued node events stamped at reconnect time (BH) | medium | Patch (`age_ms`, no clock sync) |
+| Node event lost on a dying socket (BH) | medium | Patch (re-queue) |
+| iOS stop lost during .starting (BH, ECH) | high | Patch |
+| iOS configure changes the camera, then says UNSUPPORTED (BH) | medium | Patch |
+| session_id collision within one second (BH, ECH, VG) | low | Patch (suffix) |
+| Temp file left on write failure (BH) | low | Patch |
+| Relative folder; folder not defaulting to hub.toml (ECH, BH) | low | Patch |
+| command_timeout_s nan/inf (ECH) | low | Patch |
+| No reconnect, unmatched-reply or offline-live tests (VG x3) | medium | Patch (tests) |
+| Old session's part events after a new session (ECH) | low | Deferred to Epic 4 (session recovery) |
+| command_timeout_s validation test (VG) | low | Rejected (keep it light) |
+| add_marker validation; manifest versions; cancelled flag; created_at precision (BH) | low | Rejected |
+| session_demo --duration 0 (ECH) | low | Rejected (dev aid) |
+| "six tools" count (ECH) | false | Five session tools plus get_status matches the intent |
 
 ## Verification
 

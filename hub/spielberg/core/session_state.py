@@ -1,7 +1,8 @@
 """AD-1 session state machine as a pure transition table.
 
 idle -> armed -> recording <-> paused -> ended -> collecting -> done
-(plus the keypad shortcut idle -> recording). Not wired to MCP tools yet.
+(plus the keypad shortcut idle -> recording, and armed -> ended: end_session before anything
+was recorded cancels the session).
 """
 
 from __future__ import annotations
@@ -39,6 +40,7 @@ TRANSITIONS: dict[tuple[State, Trigger], State] = {
     (State.ARMED, Trigger.KEYPAD_START): State.RECORDING,
     (State.RECORDING, Trigger.PAUSE): State.PAUSED,
     (State.PAUSED, Trigger.RESUME): State.RECORDING,
+    (State.ARMED, Trigger.END): State.ENDED,  # cancel: nothing recorded
     (State.RECORDING, Trigger.END): State.ENDED,
     (State.PAUSED, Trigger.END): State.ENDED,
     (State.ENDED, Trigger.COLLECT): State.COLLECTING,

@@ -1,0 +1,304 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://spielberg.local/protocol/manifest.schema.json",
+  "title": "Session manifest (manifest.json)",
+  "description": "Written only by the hub core (AD-6), validated against this schema, and replaced atomically after every change, together with clips.csv. Lives in <folder>/<session_id>/ next to the clips. All timing is the hub's clock: a part starts and ends at the hub_ns when part.started / part.ended arrived; *_wall are the same moments in local ISO-8601 for humans. Device times, if a node sends them, are stored raw and unused.",
+  "type": "object",
+  "required": [
+    "manifest_version",
+    "session_id",
+    "created_at",
+    "created_hub_ns",
+    "planned_duration_s",
+    "state",
+    "state_history",
+    "devices",
+    "segments",
+    "markers"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "manifest_version": {
+      "type": "string",
+      "pattern": "^[0-9]+\\.[0-9]+$"
+    },
+    "session_id": {
+      "$ref": "#/$defs/session_id"
+    },
+    "created_at": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Hub local wall-clock time at creation, ISO-8601 with offset."
+    },
+    "created_hub_ns": {
+      "$ref": "#/$defs/hub_ns"
+    },
+    "planned_duration_s": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "state": {
+      "$ref": "#/$defs/state"
+    },
+    "state_history": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "required": [
+          "state",
+          "hub_ns"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "state": {
+            "$ref": "#/$defs/state"
+          },
+          "hub_ns": {
+            "$ref": "#/$defs/hub_ns"
+          }
+        }
+      }
+    },
+    "devices": {
+      "type": "object",
+      "description": "Every camera that took part, keyed by node_id (AD-12).",
+      "propertyNames": {
+        "$ref": "#/$defs/node_id"
+      },
+      "additionalProperties": {
+        "type": "object",
+        "required": [
+          "label",
+          "model",
+          "configured"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "label": {
+            "type": "string",
+            "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$"
+          },
+          "model": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "configured": {
+            "description": "The camera.configure the node accepted at create_session, or null if it was not configured.",
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "type": "object",
+                "required": [
+                  "width",
+                  "height",
+                  "fps",
+                  "codec"
+                ],
+                "additionalProperties": false,
+                "properties": {
+                  "width": {
+                    "type": "integer",
+                    "minimum": 1
+                  },
+                  "height": {
+                    "type": "integer",
+                    "minimum": 1
+                  },
+                  "fps": {
+                    "type": "number",
+                    "exclusiveMinimum": 0
+                  },
+                  "codec": {
+                    "enum": [
+                      "hevc",
+                      "h264",
+                      "prores"
+                    ]
+                  }
+                }
+              }
+            ]
+          }
+        }
+      }
+    },
+    "segments": {
+      "type": "array",
+      "description": "Hub-numbered, session-wide segments in order (AD-8).",
+      "items": {
+        "type": "object",
+        "required": [
+          "index",
+          "start_hub_ns",
+          "end_hub_ns",
+          "parts"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "index": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "start_hub_ns": {
+            "$ref": "#/$defs/hub_ns"
+          },
+          "end_hub_ns": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/$defs/hub_ns"
+              }
+            ]
+          },
+          "parts": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": [
+                "node_id",
+                "label",
+                "name",
+                "clip",
+                "part",
+                "filename",
+                "start_hub_ns",
+                "end_hub_ns",
+                "start_wall",
+                "end_wall",
+                "bytes"
+              ],
+              "additionalProperties": false,
+              "properties": {
+                "node_id": {
+                  "$ref": "#/$defs/node_id"
+                },
+                "label": {
+                  "type": "string"
+                },
+                "name": {
+                  "type": "string",
+                  "pattern": "^[a-z0-9-]{1,40}$",
+                  "description": "Sanitised clip name from start_recording(name=...)."
+                },
+                "clip": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "description": "NN: counts up per (name, label) within the session."
+                },
+                "part": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "description": "1, or 2, 3... when the node split the clip."
+                },
+                "filename": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "start_hub_ns": {
+                  "type": [
+                    "integer",
+                    "null"
+                  ],
+                  "description": "hub_ns when part.started arrived; null if it never did."
+                },
+                "end_hub_ns": {
+                  "type": [
+                    "integer",
+                    "null"
+                  ],
+                  "description": "hub_ns when part.ended arrived; null while recording."
+                },
+                "start_wall": {
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "description": "Local ISO-8601 time of start_hub_ns."
+                },
+                "end_wall": {
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "description": "Local ISO-8601 time of end_hub_ns."
+                },
+                "bytes": {
+                  "type": [
+                    "integer",
+                    "null"
+                  ],
+                  "minimum": 0
+                },
+                "start_device_ns": {
+                  "type": [
+                    "integer",
+                    "null"
+                  ],
+                  "description": "Optional raw node clock value; unused."
+                },
+                "end_device_ns": {
+                  "type": [
+                    "integer",
+                    "null"
+                  ],
+                  "description": "Optional raw node clock value; unused."
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "markers": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "text",
+          "hub_ns"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "text": {
+            "type": "string"
+          },
+          "hub_ns": {
+            "$ref": "#/$defs/hub_ns"
+          }
+        }
+      }
+    }
+  },
+  "$defs": {
+    "session_id": {
+      "type": "string",
+      "pattern": "^[0-9]{8}-[0-9]{6}(-[0-9]+)?$"
+    },
+    "node_id": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+    },
+    "hub_ns": {
+      "type": "integer",
+      "description": "Hub CLOCK_MONOTONIC in ns (AD-7)."
+    },
+    "state": {
+      "enum": [
+        "idle",
+        "armed",
+        "recording",
+        "paused",
+        "ended",
+        "collecting",
+        "done"
+      ]
+    }
+  }
+}

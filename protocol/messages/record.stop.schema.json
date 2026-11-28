@@ -1,0 +1,30 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://spielberg.local/protocol/messages/record.stop.schema.json",
+  "title": "record.stop (hub -> node)",
+  "description": "Stop the node's recording. The node finalizes the file, sends part.ended, then answers reply {ok:true}. Not recording: reply {ok:true} (nothing to stop). A different session_id stops the current recording too (an orphan after a hub restart). A stop that arrives before recording has begun is applied as soon as it has.",
+  "allOf": [
+    {
+      "$ref": "envelope.schema.json"
+    }
+  ],
+  "type": "object",
+  "required": [
+    "v",
+    "type",
+    "id",
+    "session_id"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "v": true,
+    "type": {
+      "const": "record.stop"
+    },
+    "id": true,
+    "session_id": {
+      "type": "string",
+      "pattern": "^[0-9]{8}-[0-9]{6}(-[0-9]+)?$"
+    }
+  }
+}

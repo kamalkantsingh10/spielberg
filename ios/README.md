@@ -4,7 +4,8 @@ A minimal SwiftUI and AVFoundation camera app, built on Linux with
 [xtool](https://github.com/xtool-org/xtool). It records 4K/30 HEVC with AAC
 audio and switches between the ultra-wide and wide lens mid-recording without
 cutting the file. Since Story 1.3 it also joins the Spielberg hub on the LAN
-and reports what its camera can really do.
+and reports what its camera can really do. Since Story 1.4 recording is driven
+by the hub only: there is no Record button on the phone.
 
 ## Build and run
 
@@ -24,9 +25,12 @@ phone under Settings → General → VPN & Device Management.
 
 ## Using it
 
-- **Record:** tap the red button. While recording it turns into a square and a
-  red timer shows the elapsed time. Tap it again to stop.
-- **Zoom stops:** the row of buttons above Record has one button per real zoom
+- **Recording** is started and stopped by the hub (the agent's
+  `start_recording` / `stop_recording`). The status above the zoom row shows
+  `● REC <clip> mm:ss` in red while recording (for example
+  `● REC test-shot_iphone17_01 00:07`), `starting…` / `stopping…` in between,
+  and `idle` otherwise.
+- **Zoom stops:** the row of buttons at the bottom has one button per real zoom
   stop the camera reports: the ultra-wide (0.5×), each lens switch-over (1×)
   and, on iOS 18+, each native-resolution sensor crop (for example 2×). Tap one
   to ramp the zoom to that stop. The stop nearest the current zoom is
@@ -36,13 +40,14 @@ phone under Settings → General → VPN & Device Management.
   the stops. The zoom is clamped to the device limits. The readout on the
   right, like the stop labels, is the zoom factor ÷ the first switch-over
   factor, so 0.5× means ultra-wide and 1× means wide.
-- **Orientation:** the clip takes the phone's orientation at the moment you tap
-  Record and keeps it until you stop.
+- **Orientation:** the clip takes the phone's orientation at the moment
+  recording starts and keeps it until it stops.
 - The top label shows the active format, for example
   `3840×2160 · 30 fps · HEVC`, and any status or error text.
-- The screen stays awake while recording. A phone call or sending the app to
-  the background stops the recording and finalizes the file
-  ("recording stopped: interrupted").
+- The screen stays awake while the hub is connected or a recording runs. A
+  phone call or sending the app to the background stops the recording and
+  finalizes the file ("recording stopped: interrupted"); the hub gets the
+  `part.ended` for it.
 
 ## Hub connection
 
@@ -65,6 +70,14 @@ The top label shows the link state:
 | `reconnecting` | The link dropped. Retries with backoff (1, 2, 4, 8, 10 s…). |
 | `network permission denied` | Local Network is off for Spielberg. Turn it on in Settings → Privacy & Security → Local Network, then come back to the app. |
 
+After the handshake the app runs the hub's commands: `camera.configure`
+(applies size, fps and codec, or `UNSUPPORTED` if the camera doesn't report
+that combination; `INVALID_STATE` while recording), `record.start` (records
+the exact file name the hub sends) and `record.stop`. It answers each with
+`reply` or `error` and sends `part.started` / `part.ended` (with the file size).
+If the link is down when a part event happens, the event is kept and sent after
+the next reconnect. A dropped link never stops a recording.
+
 A rejection from the hub (an `error` frame) or a link failure shows in orange
 under the state, for example `UNSUPPORTED: ...`; a Keychain problem with the
 `node_id` shows in red (`identity not saved: <status>`). A dropped link never
@@ -85,20 +98,21 @@ uv run python tools/list_devices.py       # terminal 2: devices + latest events 
 
 The `node_id` (a UUIDv4) is created on first launch and, like the label, kept in
 the Keychain, so it survives `xtool dev` reinstalls and re-signs. The label
-(default `iphone17`) is the name the hub knows this phone by (used in session
-file names from Story 1.4). Tap the pencil button next to the hub state to
+(default `iphone17`) is the name the hub knows this phone by (it goes into
+clip file names, e.g. `test-shot_iphone17_01.mov`). Tap the pencil button next to the hub state to
 change it. Input is trimmed and lower-cased, then must match
 `^[a-z0-9][a-z0-9_-]{0,31}$` (letters, digits, `_` and `-`, up to 32
 characters), otherwise it is rejected with a message. A new label reconnects to the hub right away.
 
 ## Getting clips off the phone
 
-Clips are saved as `Documents/clip_YYYYMMDD-HHMMSS.mov`. In the Files app, open
-**On My iPhone → Spielberg** and share or AirDrop a clip, or copy it over USB
+Clips are saved as `Documents/<session_id>/<name>_<label>_<NN>.mov`, with the
+name the hub chose. In the Files app, open **On My iPhone → Spielberg →
+<session_id>** and share or AirDrop a clip, or copy it over USB
 from the Finder or another file-transfer tool. To check a clip:
 
 ```sh
-ffprobe -v error -show_entries stream=codec_name,width,height,r_frame_rate -of compact clip_*.mov
+ffprobe -v error -show_entries stream=codec_name,width,height,r_frame_rate -of compact *_iphone17_*.mov
 # expect: hevc 3840x2160 30/1, plus an aac stream
 ```
 
@@ -149,3 +163,13 @@ Still to check by hand on the phone (Story 1.3):
 - [ ] Stopping the hub shows `reconnecting`; restarting it reconnects, and a
       recording in progress keeps going.
 - [ ] With Local Network turned off, the app shows `network permission denied`.
+
+Still to check by hand on the phone (Story 1.4):
+
+- [ ] With the hub restarted on the new code and the app reinstalled
+      (`xtool dev`), `tools/session_demo.py --name test-shot` makes the phone
+      show `● REC test-shot_iphone17_01` for about 10 s, and the manifest and
+      `clips.csv` list that file with a start and end time.
+- [ ] There is no Record button; the status line shows `idle` when not recording.
+- [ ] `--duration 5` stops the phone by itself after about 5 s.
+- [ ] Stopping the hub mid-clip keeps the phone recording.

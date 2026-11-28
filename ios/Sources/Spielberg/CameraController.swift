@@ -11,8 +11,40 @@ final class CameraController: NSObject, ObservableObject, @unchecked Sendable {
     enum RecordingState: Equatable {
         case idle
         case starting
-        case recording(since: Date)
+        /// `clip` is the file name without extension, e.g. `test-shot_iphone17_01`.
+        case recording(since: Date, clip: String)
         case stopping
+    }
+
+    /// A hub command failure, sent back as `error {code, message}` (codes from protocol/errors.json).
+    struct NodeError: Error {
+        let code: String
+        let message: String
+        static func invalidState(_ message: String) -> NodeError { NodeError(code: "INVALID_STATE", message: message) }
+        static func unsupported(_ message: String) -> NodeError { NodeError(code: "UNSUPPORTED", message: message) }
+    }
+
+    /// The recording the hub asked for (AD-13: the only session state a node holds).
+    private final class ActiveRecording {
+        let sessionID: String
+        let segment: Int
+        let part: Int
+        let filename: String
+        let url: URL
+        var startCompletion: ((NodeError?) -> Void)?
+        var stopCompletions: [(NodeError?) -> Void] = []
+        var startDeviceNs: Int64?
+        /// A record.stop that arrived before the first frame; applied in `markStarted`.
+        var stopPending = false
+        init(sessionID: String, segment: Int, part: Int, filename: String, url: URL,
+             startCompletion: @escaping (NodeError?) -> Void) {
+            self.sessionID = sessionID
+            self.segment = segment
+            self.part = part
+            self.filename = filename
+            self.url = url
+            self.startCompletion = startCompletion
+        }
     }
 
     // MARK: UI state (main queue only)
@@ -33,6 +65,9 @@ final class CameraController: NSObject, ObservableObject, @unchecked Sendable {
     /// True once the session is configured and running (the hub link starts then).
     @Published private(set) var isSessionReady = false
 
+    /// `part.started` / `part.ended` bodies for the hub (main queue). Set by `HubClient`.
+    var onPartEvent: (([String: Any]) -> Void)?
+
     let session = AVCaptureSession()
 
     // MARK: Session-queue state
@@ -50,8 +85,9 @@ final class CameraController: NSObject, ObservableObject, @unchecked Sendable {
     private var rotationCoordinator: AVCaptureDevice.RotationCoordinator?
     private var observations: [NSKeyValueObservation] = []
     private var notificationTokens: [NSObjectProtocol] = []
-    private var previousIdleTimerDisabled = false
     private var stopReasonInterrupted = false
+    private var active: ActiveRecording?
+    private var hubConnected = false
 
     var isRecordingActive: Bool { recordingState != .idle }
 
@@ -180,12 +216,9 @@ final class CameraController: NSObject, ObservableObject, @unchecked Sendable {
         session.startRunning()
 
         let switchOver = device.virtualDeviceSwitchOverVideoZoomFactors.first.map { CGFloat($0.doubleValue) } ?? 2
-        // Label what the device is really using, not what we asked for.
+        var label = Self.formatLabel(device: device, codecName: codecName)
         let dims = CMVideoFormatDescriptionGetDimensions(device.activeFormat.formatDescription)
-        let isTargetFormat = dims.width == 3840 && dims.height == 2160
-        let fpsLabel = Self.frameRateLabel(device.activeVideoMinFrameDuration)
-        var label = "\(dims.width)×\(dims.height) · \(fpsLabel) fps · \(codecName)"
-        if !isTargetFormat { label += " (4K/30 unavailable)" }
+        if !(dims.width == 3840 && dims.height == 2160) { label += " (4K/30 unavailable)" }
         let initialZoom = device.videoZoomFactor
         let stops = Self.zoomStops(for: device)
 
@@ -253,6 +286,21 @@ final class CameraController: NSObject, ObservableObject, @unchecked Sendable {
         return stops
     }
 
+    /// What the device is really using, not what we asked for, e.g. "3840×2160 · 30 fps · HEVC".
+    private static func formatLabel(device: AVCaptureDevice, codecName: String) -> String {
+        let dims = CMVideoFormatDescriptionGetDimensions(device.activeFormat.formatDescription)
+        let fpsLabel = frameRateLabel(device.activeVideoMinFrameDuration)
+        return "\(dims.width)×\(dims.height) · \(fpsLabel) fps · \(codecName)"
+    }
+
+    private static func pixelRank(_ f: AVCaptureDevice.Format) -> Int {
+        switch CMFormatDescriptionGetMediaSubType(f.formatDescription) {
+        case kCVPixelFormatType_420YpCbCr8BiPlanarFullRange: return 2
+        case kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange: return 1
+        default: return 0
+        }
+    }
+
     private static func frameRateLabel(_ minFrameDuration: CMTime) -> String {
         guard minFrameDuration.isValid, minFrameDuration.value > 0 else { return "?" }
         let fps = Double(minFrameDuration.timescale) / Double(minFrameDuration.value)
@@ -277,11 +325,152 @@ final class CameraController: NSObject, ObservableObject, @unchecked Sendable {
         }
     }
 
-    /// Whether the movie output is recording right now, delivered on main.
-    func movieOutputIsRecording(_ completion: @escaping (Bool) -> Void) {
+    /// `hello.recording_state` (main queue): what this node is recording right now (AD-13).
+    var helloRecordingState: [String: Any] {
+        guard let active else { return ["recording": false] }
+        return ["recording": true, "session_id": active.sessionID,
+                "segment_index": active.segment, "part": active.part]
+    }
+
+    /// The screen stays awake while the hub is connected or a recording runs (main queue).
+    func setHubConnected(_ connected: Bool) {
+        hubConnected = connected
+        updateIdleTimer()
+    }
+
+    private func updateIdleTimer() {
+        UIApplication.shared.isIdleTimerDisabled = hubConnected || recordingState != .idle
+    }
+
+    // MARK: Hub commands (called on main, completions on main)
+
+    /// `camera.configure`: applies size, fps and codec, or UNSUPPORTED when the
+    /// combination isn't something this camera reports; INVALID_STATE while recording.
+    func configure(width: Int, height: Int, fps: Double, codec: String,
+                   completion: @escaping (NodeError?) -> Void) {
+        let finish: (NodeError?) -> Void = { error in DispatchQueue.main.async { completion(error) } }
         sessionQueue.async {
-            let recording = self.movieOutput.isRecording
-            DispatchQueue.main.async { completion(recording) }
+            guard self.isConfigured, let device = self.videoDevice else {
+                return finish(.invalidState("camera not ready"))
+            }
+            guard !self.movieOutput.isRecording else {
+                return finish(.invalidState("format, fps and codec cannot change while recording"))
+            }
+            let codecType: AVVideoCodecType
+            switch codec {
+            case "hevc": codecType = .hevc
+            case "h264": codecType = .h264
+            case "prores": codecType = .proRes422
+            default: return finish(.unsupported("codec \(codec) is not supported"))
+            }
+            let candidates = device.formats.filter { format in
+                let dims = CMVideoFormatDescriptionGetDimensions(format.formatDescription)
+                return Int(dims.width) == width && Int(dims.height) == height
+                    && format.videoSupportedFrameRateRanges.contains {
+                        $0.minFrameRate <= fps + 0.01 && fps <= $0.maxFrameRate + 0.01
+                    }
+            }
+            guard let format = candidates.enumerated().sorted(by: { a, b in
+                let ra = Self.pixelRank(a.element), rb = Self.pixelRank(b.element)
+                return ra != rb ? ra > rb : a.offset < b.offset
+            }).first?.element else {
+                return finish(.unsupported("\(width)x\(height) at \(fps) fps is not in the capabilities report"))
+            }
+            // Codec availability depends on the active format, so it can only be checked after
+            // applying it; on a refusal the previous format and frame rate are put back.
+            let previous = (device.activeFormat, device.activeVideoMinFrameDuration, device.activeVideoMaxFrameDuration)
+            func apply(_ f: AVCaptureDevice.Format, _ minDuration: CMTime, _ maxDuration: CMTime) throws {
+                try device.lockForConfiguration()
+                device.activeFormat = f
+                device.activeVideoMinFrameDuration = minDuration
+                device.activeVideoMaxFrameDuration = maxDuration
+                device.unlockForConfiguration()
+            }
+            let duration = CMTime(value: 1000, timescale: CMTimeScale((fps * 1000).rounded()))
+            do {
+                try apply(format, duration, duration)
+            } catch {
+                return finish(.unsupported("could not apply the format: \(error.localizedDescription)"))
+            }
+            guard let connection = self.movieOutput.connection(with: .video),
+                  self.movieOutput.availableVideoCodecTypes.contains(codecType) else {
+                try? apply(previous.0, previous.1, previous.2)
+                return finish(.unsupported("codec \(codec) is not available for \(width)x\(height)"))
+            }
+            self.movieOutput.setOutputSettings([AVVideoCodecKey: codecType], for: connection)
+            let label = Self.formatLabel(device: device, codecName: codec == "h264" ? "H.264" : codec.uppercased())
+            let stops = Self.zoomStops(for: device)
+            DispatchQueue.main.async {
+                self.formatLabel = label
+                self.zoomStops = stops
+                completion(nil)
+            }
+        }
+    }
+
+    /// `record.start`: records the exact file name the hub chose, in
+    /// `Documents/<session_id>/` (so a name reused in another session never collides).
+    /// The completion runs after `part.started` has been emitted.
+    func startRecording(sessionID: String, segment: Int, filename: String,
+                        completion: @escaping (NodeError?) -> Void) {
+        guard permissionMessage == nil, isSessionReady else { return completion(.invalidState("camera not ready")) }
+        guard active == nil, recordingState == .idle else {
+            return completion(.invalidState("already recording"))
+        }
+        guard !filename.contains("/"), !filename.hasPrefix(".") else {
+            return completion(.unsupported("bad file name \(filename)"))
+        }
+        let url: URL
+        do {
+            url = try Self.clipURL(sessionID: sessionID, filename: filename)
+        } catch {
+            return completion(.unsupported("cannot create the session folder: \(error.localizedDescription)"))
+        }
+        guard !FileManager.default.fileExists(atPath: url.path) else {
+            return completion(.invalidState("\(filename) already exists"))
+        }
+        let recording = ActiveRecording(sessionID: sessionID, segment: segment, part: 1,
+                                        filename: filename, url: url, startCompletion: completion)
+        active = recording
+        // Orientation is taken when recording starts and kept for the whole part.
+        let angle = rotationCoordinator?.videoRotationAngleForHorizonLevelCapture
+        stopReasonInterrupted = false
+        statusMessage = nil
+        recordingState = .starting
+        updateIdleTimer()
+
+        sessionQueue.async {
+            guard self.isConfigured, !self.movieOutput.isRecording else {
+                DispatchQueue.main.async {
+                    guard self.active === recording else { return }
+                    self.active = nil
+                    self.finishUI(message: "Camera not ready")
+                    completion(.invalidState("camera not ready"))
+                }
+                return
+            }
+            if let angle, let connection = self.movieOutput.connection(with: .video),
+               connection.isVideoRotationAngleSupported(angle) {
+                connection.videoRotationAngle = angle
+            }
+            self.movieOutput.startRecording(to: url, recordingDelegate: self)
+        }
+    }
+
+    /// `record.stop`: finalizes the file; the completion runs after `part.ended`.
+    /// Not recording: nothing to stop (ok). A different session_id stops the current
+    /// recording too: it is an orphan the hub lost track of (hub restart).
+    /// A stop that arrives before the first frame is applied once recording has begun.
+    func stopRecording(sessionID: String, completion: @escaping (NodeError?) -> Void) {
+        guard let active else { return completion(nil) }
+        active.stopCompletions.append(completion)
+        guard active.startDeviceNs != nil else {
+            active.stopPending = true
+            return
+        }
+        if case .recording = recordingState { recordingState = .stopping }
+        sessionQueue.async {
+            if self.movieOutput.isRecording { self.movieOutput.stopRecording() }
         }
     }
 
@@ -354,38 +543,6 @@ final class CameraController: NSObject, ObservableObject, @unchecked Sendable {
 
     // MARK: Recording
 
-    func toggleRecording() {
-        switch recordingState {
-        case .idle: startRecording()
-        case .recording: stopRecording(interrupted: false)
-        case .starting, .stopping: break
-        }
-    }
-
-    private func startRecording() {
-        guard permissionMessage == nil else { return }
-        // Orientation is captured at the tap and kept for the whole clip.
-        let angle = rotationCoordinator?.videoRotationAngleForHorizonLevelCapture
-        previousIdleTimerDisabled = UIApplication.shared.isIdleTimerDisabled
-        UIApplication.shared.isIdleTimerDisabled = true
-        stopReasonInterrupted = false
-        statusMessage = nil
-        recordingState = .starting
-
-        sessionQueue.async {
-            guard self.isConfigured, !self.movieOutput.isRecording else {
-                DispatchQueue.main.async { self.finishUI(message: "Camera not ready") }
-                return
-            }
-            if let angle, let connection = self.movieOutput.connection(with: .video),
-               connection.isVideoRotationAngleSupported(angle) {
-                connection.videoRotationAngle = angle
-            }
-            let url = Self.newClipURL()
-            self.movieOutput.startRecording(to: url, recordingDelegate: self)
-        }
-    }
-
     private func stopRecording(interrupted: Bool) {
         if interrupted { stopReasonInterrupted = true }
         if case .recording = recordingState { recordingState = .stopping }
@@ -397,24 +554,51 @@ final class CameraController: NSObject, ObservableObject, @unchecked Sendable {
     /// Returns to idle and restores the idle timer.
     private func finishUI(message: String?) {
         recordingState = .idle
-        UIApplication.shared.isIdleTimerDisabled = previousIdleTimerDisabled
         stopReasonInterrupted = false
         statusMessage = message
+        updateIdleTimer()
     }
 
-    private static func newClipURL() -> URL {
+    /// `Documents/<session_id>/<filename>`; creates the folder.
+    private static func clipURL(sessionID: String, filename: String) throws -> URL {
         let documents = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.dateFormat = "yyyyMMdd-HHmmss"
-        let stamp = formatter.string(from: Date())
-        var url = documents.appendingPathComponent("clip_\(stamp).mov")
-        var n = 2
-        while FileManager.default.fileExists(atPath: url.path) {
-            url = documents.appendingPathComponent("clip_\(stamp)-\(n).mov")
-            n += 1
+        let folder = documents.appendingPathComponent(sessionID, isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        return folder.appendingPathComponent(filename)
+    }
+
+    /// Host time now, in ns (the `host_time` device clock, AD-7).
+    private static func hostTimeNs() -> Int64 {
+        nanoseconds(CMClockGetTime(CMClockGetHostTimeClock()))
+    }
+
+    private static func nanoseconds(_ time: CMTime) -> Int64 {
+        CMTimeConvertScale(time, timescale: 1_000_000_000, method: .roundHalfAwayFromZero).value
+    }
+
+    /// First frame written: emit `part.started`, then answer `record.start`. Main queue.
+    private func markStarted(url: URL, startDeviceNs: Int64) {
+        guard let active, active.url == url, active.startDeviceNs == nil else { return }
+        active.startDeviceNs = startDeviceNs
+        if recordingState == .starting {
+            recordingState = .recording(since: Date(), clip: (active.filename as NSString).deletingPathExtension)
         }
-        return url
+        onPartEvent?([
+            "type": "part.started",
+            "session_id": active.sessionID,
+            "segment_index": active.segment,
+            "part": active.part,
+            "filename": active.filename,
+            "start_device_ns": startDeviceNs,
+        ])
+        active.startCompletion?(nil)
+        active.startCompletion = nil
+        if active.stopPending {
+            recordingState = .stopping
+            sessionQueue.async {
+                if self.movieOutput.isRecording { self.movieOutput.stopRecording() }
+            }
+        }
     }
 
     // MARK: Interruptions (main queue)
@@ -459,16 +643,40 @@ final class CameraController: NSObject, ObservableObject, @unchecked Sendable {
 
 extension CameraController: AVCaptureFileOutputRecordingDelegate {
     func fileOutput(_ output: AVCaptureFileOutput, didStartRecordingTo fileURL: URL, from connections: [AVCaptureConnection]) {
-        DispatchQueue.main.async {
-            if self.recordingState == .starting {
-                self.recordingState = .recording(since: Date())
+        // Fallback when the first frame's PTS isn't available (before iOS 18): the host
+        // time of this callback, a few ms after the first frame. On iOS 18+ the startPTS
+        // callback below supplies the real first-frame time; this only fires if it doesn't come.
+        let hostNs = Self.hostTimeNs()
+        if #available(iOS 18.0, *) {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+                self.markStarted(url: fileURL, startDeviceNs: hostNs)
             }
+        } else {
+            DispatchQueue.main.async { self.markStarted(url: fileURL, startDeviceNs: hostNs) }
         }
+    }
+
+    /// iOS 18+: `startPTS` is the first video frame's presentation time on the capture
+    /// session's synchronization clock; convert it to host time (AD-7 `host_time`).
+    @available(iOS 18.0, *)
+    func fileOutput(_ output: AVCaptureFileOutput, didStartRecordingTo fileURL: URL, startPTS: CMTime,
+                    from connections: [AVCaptureConnection]) {
+        var ns = Self.hostTimeNs()
+        if startPTS.isValid, let clock = session.synchronizationClock {
+            let host = CMSyncConvertTime(startPTS, from: clock, to: CMClockGetHostTimeClock())
+            if host.isValid { ns = Self.nanoseconds(host) }
+        }
+        let startNs = ns
+        DispatchQueue.main.async { self.markStarted(url: fileURL, startDeviceNs: startNs) }
     }
 
     func fileOutput(_ output: AVCaptureFileOutput, didFinishRecordingTo outputFileURL: URL, from connections: [AVCaptureConnection], error: Error?) {
         let name = outputFileURL.lastPathComponent
         let fileExists = FileManager.default.fileExists(atPath: outputFileURL.path)
+        let size = (try? FileManager.default.attributesOfItem(atPath: outputFileURL.path)[.size] as? NSNumber)?.int64Value ?? 0
+        let duration = output.recordedDuration
+        let durationNs: Int64? = duration.isValid && duration.seconds > 0 ? Self.nanoseconds(duration) : nil
+        let finishHostNs = Self.hostTimeNs()
         var message = "Saved \(name)"
         var succeeded = true
         var sessionInterrupted = false
@@ -488,6 +696,28 @@ extension CameraController: AVCaptureFileOutputRecordingDelegate {
         let didSucceed = succeeded
 
         DispatchQueue.main.async {
+            if let active = self.active, active.url == outputFileURL {
+                self.active = nil
+                if let start = active.startDeviceNs {
+                    // end = first-frame time + recorded duration (the last frame's end).
+                    // Without a duration, fall back to the host time of this callback.
+                    let end = durationNs.map { start + $0 } ?? finishHostNs
+                    self.onPartEvent?([
+                        "type": "part.ended",
+                        "session_id": active.sessionID,
+                        "segment_index": active.segment,
+                        "part": active.part,
+                        "filename": active.filename,
+                        "end_device_ns": end,
+                        "bytes": size,
+                    ])
+                    active.stopCompletions.forEach { $0(nil) }
+                } else {
+                    let failure = NodeError.unsupported(didSucceed ? "recording did not start" : errorMessage)
+                    active.startCompletion?(failure)
+                    active.stopCompletions.forEach { $0(nil) }
+                }
+            }
             var finalMessage = errorMessage
             if self.stopReasonInterrupted || wasInterrupted {
                 finalMessage = "recording stopped: interrupted — "

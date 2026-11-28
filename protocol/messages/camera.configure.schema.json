@@ -1,0 +1,19 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://spielberg.local/protocol/messages/camera.configure.schema.json",
+  "title": "camera.configure (hub -> node)",
+  "description": "Set the recording format. The node applies it and answers reply {ok:true}, or error UNSUPPORTED when the combination is outside its capabilities.report, or INVALID_STATE while recording (AD-9). create_session sends one to every connected camera: 3840x2160 at 30 fps HEVC, or the highest format the node reports.",
+  "allOf": [{ "$ref": "envelope.schema.json" }],
+  "type": "object",
+  "required": ["v", "type", "id", "width", "height", "fps", "codec"],
+  "additionalProperties": false,
+  "properties": {
+    "v": true,
+    "type": { "const": "camera.configure" },
+    "id": true,
+    "width": { "type": "integer", "minimum": 1 },
+    "height": { "type": "integer", "minimum": 1 },
+    "fps": { "type": "number", "exclusiveMinimum": 0 },
+    "codec": { "enum": ["hevc", "h264", "prores"] }
+  }
+}

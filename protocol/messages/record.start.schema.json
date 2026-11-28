@@ -1,0 +1,40 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://spielberg.local/protocol/messages/record.start.schema.json",
+  "title": "record.start (hub -> node)",
+  "description": "Start recording one clip. The hub picks the exact, session-unique file name (<name>_<label>_<NN>.<ext>) and the node uses it as is (in its own per-session folder). The node sends part.started once recording has begun, then answers reply {ok:true}. INVALID_STATE if it is already recording or the file exists.",
+  "allOf": [
+    {
+      "$ref": "envelope.schema.json"
+    }
+  ],
+  "type": "object",
+  "required": [
+    "v",
+    "type",
+    "id",
+    "session_id",
+    "segment_index",
+    "filename"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "v": true,
+    "type": {
+      "const": "record.start"
+    },
+    "id": true,
+    "session_id": {
+      "type": "string",
+      "pattern": "^[0-9]{8}-[0-9]{6}(-[0-9]+)?$"
+    },
+    "segment_index": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "Hub segment (internal; not part of the file name)."
+    },
+    "filename": {
+      "$ref": "part.started.schema.json#/$defs/filename"
+    }
+  }
+}

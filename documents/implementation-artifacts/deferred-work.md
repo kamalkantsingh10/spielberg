@@ -25,3 +25,6 @@
 - source_spec: `documents/implementation-artifacts/spec-1-4-agent-records-session.md`
   summary: Epic 5 clock sync must sample phone↔hub offsets while cameras are idle too, not only while recording.
   evidence: Kamal's model (2026-11-28) is short agent-chosen shots, with cameras mostly off. Shots that start cold mid-session still need accurate hub_ns for the editor's timeline.
+- source_spec: `documents/implementation-artifacts/spec-1-4-agent-records-session.md`
+  summary: Route part events for an older, still-open session to that session's manifest (sessions kept by session_id) instead of treating them as stray.
+  evidence: A new session created while old parts are open stray-stops late part.ended events, so the old manifest and clips.csv never get end times. Pairs with Epic 4 session recovery.

@@ -4,8 +4,8 @@ The hub daemon: one Python process that phones connect to (WebSocket `/node` on 
 and the cameraman agent drives (MCP over Streamable HTTP on `127.0.0.1`). It advertises
 itself over mDNS as `_spielberg._tcp`. The wire contract lives in [`../protocol/`](../protocol/).
 
-Layout: `spielberg/core/` is the pure core (registry, event log, session state machine; no
-I/O), `spielberg/adapters/` holds everything that touches the outside world, `spielberg/app.py`
+Layout: `spielberg/core/` is the pure core (registry, event log, session state machine and
+session model in `session.py`; no I/O), `spielberg/adapters/` holds everything that touches the outside world, `spielberg/app.py`
 wires them together.
 
 ## Run it in the foreground
@@ -22,6 +22,7 @@ On first start it writes `~/.config/spielberg/hub.toml` with the defaults:
 | `node_port` | `8765` | LAN port for phones (`ws://<hub>:8765/node`, later the upload routes) |
 | `mcp_port` | `8766` | MCP for the agent: `http://127.0.0.1:8766/mcp` (loopback only, by design) |
 | `default_session_dir` | `~/Videos/spielberg` | Where keypad-started sessions go (later stories) |
+| `command_timeout_s` | `10` | How long the hub waits for a phone to answer a command before `DEVICE_OFFLINE` |
 
 Logs are JSON lines on stdout. Flags: `--config PATH`, `--no-mdns`.
 
@@ -49,7 +50,41 @@ Point an MCP client at `http://127.0.0.1:8766/mcp`, for example in Claude Code:
 claude mcp add --transport http spielberg http://127.0.0.1:8766/mcp
 ```
 
-Tools so far: `list_devices` and `get_events(since_seq)`.
+## MCP tools
+
+| Tool | What it does |
+| --- | --- |
+| `list_devices()` | Every phone that ever connected, with its capability report |
+| `get_events(since_seq)` | Events after `since_seq`, in order (the guaranteed delivery path) |
+| `create_session(folder=None, planned_duration_s=14400)` | Makes `<folder>/<session_id>/` (absolute folder, default `default_session_dir`; `session_id` = local `YYYYMMDD-HHMMSS`, `-2`, `-3` if taken), sends every connected camera `camera.configure` (4K/30 HEVC or its best format), writes `manifest.json` + `clips.csv`. State `armed` |
+| `start_recording(name, devices=None, duration_s=None)` | Starts a named clip on those labels (`None` = every connected camera; `[]` is refused). A camera already recording gets `INVALID_STATE`. Each camera records `<name>_<label>_<NN>.mov`. With `duration_s` the hub stops them by itself (event `record.auto_stop`, retried with backoff up to every 5 s if the stop fails); a manual stop first cancels that. The first call moves the session to `recording` |
+| `stop_recording(devices=None)` | Stops those cameras. The session stays `recording` with an empty live set, so markers still work. With no session recording, `stop_recording([label])` stops a phone that reported an orphan recording (event `node.orphan_recording`) |
+| `add_marker(text)` | `{text, hub_ns}`, only while `recording` |
+| `end_session()` | Stops every live camera, then `ended`. From `armed` it cancels the session (no clips) |
+| `get_status()` | Session state, live set, segment, `manifest_error`, and each device's connection and current clip |
+
+Session calls queue on one lock (they never interleave or fail for being busy), and the
+per-device commands inside a call run concurrently. A camera that ends its clip by itself
+(interruption, backgrounding) leaves the live set. Multi-device calls return one result per device: `{device, ok, file?}` or `{device, error}`. An
+unknown or offline label is `DEVICE_OFFLINE`; a node's own refusal is passed through; no answer
+within `command_timeout_s` is `DEVICE_OFFLINE`. Calls in the wrong state fail with
+`INVALID_STATE`; a bad argument (an empty name after sanitising, `duration_s` < 1) with
+`UNSUPPORTED`. A failing tool returns `is_error` with the text
+`Error executing tool <name>: {"code": ..., "message": ...}`.
+
+Timing is the hub's clock only: a clip starts and ends when the phone's `part.started` /
+`part.ended` reaches the hub. `clips.csv` lists `name,camera,file,start_wall,end_wall,
+duration_s,start_hub_ns,end_hub_ns` per clip, ready for the editor.
+
+Try a whole session against a running hub (with the phone or the fake node connected):
+
+```sh
+uv run python tools/session_demo.py --name test-shot                 # 10 s clip, marker, prints manifest + clips.csv
+uv run python tools/session_demo.py --name test-shot --duration 5    # the hub stops it after 5 s
+```
+
+The fake node answers commands like a phone: `--refuse record.start` makes it reply with an
+error, `--silent record.start` makes it never answer (the hub times out).
 
 ## Install as a user service
 
@@ -84,7 +119,9 @@ Narrow the source range to your home subnet.
 uv run pytest -q
 ```
 
-Core unit tests (state machine, registry and reconnect, event log, the no-I/O import check)
-plus one integration test that starts the app on free ports and drives the handshake matrix
-over a real WebSocket and MCP client. `pyproject.toml` disables the ROS pytest plugins that
+Core unit tests (state machine, registry and reconnect, event log, session model with live
+set, clip names, markers, wrong-state errors, cancel and auto-stop, the no-I/O import check)
+plus two integration tests that start the app on free ports: the handshake matrix, and the
+session matrix with fake nodes (happy path, unknown device, refusal, timeout, auto-stop,
+cancel), checking `manifest.json` and `clips.csv` in a temp folder. `pyproject.toml` disables the ROS pytest plugins that
 leak in from `/opt/ros` on `PYTHONPATH`.

@@ -9,6 +9,7 @@ it is marked disconnected (never deleted) when its socket closes.
 from __future__ import annotations
 
 import copy
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Any
@@ -22,6 +23,11 @@ SUPPORTED_MAJOR = 1
 PROTOCOL_VERSION = f"{SUPPORTED_MAJOR}.0"
 
 ENVELOPE_KEYS = frozenset({"v", "type", "id"})
+
+# Node facts after the handshake, handed to the session core.
+NODE_EVENT_TYPES = frozenset({"part.started", "part.ended"})
+# Command answers. The adapter matches them to pending commands first; what's left is late.
+REPLY_TYPES = frozenset({"reply", "error"})
 
 
 def check_major(v: Any) -> None:
@@ -84,6 +90,25 @@ class DeviceRegistry:
         self._devices: dict[str, Device] = {}
         self._next_token = 1
         self.hub_version = hub_version
+        self._node_event_sink: Callable[[Device, dict[str, Any]], None] | None = None
+        self._node_ready_sink: Callable[[Device], None] | None = None
+
+    def set_node_event_sink(self, sink: Callable[[Device, dict[str, Any]], None]) -> None:
+        """Where post-handshake node facts (part.started / part.ended) go: the session core."""
+        self._node_event_sink = sink
+
+    def set_node_ready_sink(self, sink: Callable[[Device], None]) -> None:
+        """Called after every completed handshake (hello + capabilities.report)."""
+        self._node_ready_sink = sink
+
+    def connected(self) -> list[Device]:
+        return [d for d in self._devices.values() if d.connected]
+
+    def by_label(self, label: str) -> Device | None:
+        """The device with this label, preferring a connected one."""
+        matches = [d for d in self._devices.values() if d.label == label]
+        matches.sort(key=lambda d: not d.connected)
+        return matches[0] if matches else None
 
     def list(self) -> list[Device]:
         return list(self._devices.values())
@@ -128,6 +153,8 @@ class DeviceRegistry:
         self._events.append(
             ev.CAPABILITIES_RECEIVED, node_id=node_id, label=device.label, capabilities=copy.deepcopy(capabilities)
         )
+        if self._node_ready_sink is not None:
+            self._node_ready_sink(device)
         return device
 
     def _owns(self, token: int, node_id: str) -> bool:
@@ -148,6 +175,17 @@ class DeviceRegistry:
         self._events.append(
             ev.NODE_DISCONNECTED, node_id=node_id, label=label, reason=reason, superseded=superseded
         )
+
+    def _node_event(self, node_id: str, msg: dict[str, Any]) -> None:
+        device = self._devices[node_id]
+        if self._node_event_sink is not None:
+            self._node_event_sink(device, msg)
+
+    def _unmatched_reply(self, node_id: str, msg: dict[str, Any]) -> None:
+        data: dict[str, Any] = {"node_id": node_id, "reply_type": msg.get("type"), "reply_id": msg.get("id")}
+        if msg.get("type") == "error":
+            data["error"] = copy.deepcopy(msg.get("error"))
+        self._events.append(ev.NODE_REPLY_UNMATCHED, **data)
 
     def _reject(self, reason: str, code: str, node_id: str | None, peer: str | None) -> None:
         self._events.append(ev.NODE_REJECTED, node_id=node_id, peer=peer, code=code, reason=reason)
@@ -182,6 +220,10 @@ class NodeConnection:
     def node_id(self) -> str | None:
         return self.hello["node_id"] if self.hello else None
 
+    @property
+    def token(self) -> int:
+        return self._token
+
     def on_frame(self, msg: dict[str, Any]) -> dict[str, Any] | None:
         """Handle one valid frame. Returns a reply message to send, or None."""
         mtype = msg.get("type")
@@ -206,14 +248,22 @@ class NodeConnection:
             self.phase = Phase.READY
             return None
         if self.phase is Phase.READY:
-            # Later stories add commands, replies and node events here.
             assert self.hello is not None
-            if not self._registry._owns(self._token, self.hello["node_id"]):
+            node_id = self.hello["node_id"]
+            if not self._registry._owns(self._token, node_id):
                 raise HubError(INVALID_STATE, "superseded: a newer connection owns this node_id")
             if mtype == "capabilities.report":
                 self._registry._register(self._token, self.peer, self.hello, msg)
                 return None
-            raise HubError(UNSUPPORTED, f"message type {mtype!r} is not supported yet")
+            if mtype in NODE_EVENT_TYPES:
+                self._registry._node_event(node_id, msg)
+                return None
+            if mtype in REPLY_TYPES:
+                # The adapter routes answers to pending commands; this one has none (e.g. it
+                # arrived after the command timed out). Logged, never fatal.
+                self._registry._unmatched_reply(node_id, msg)
+                return None
+            raise HubError(UNSUPPORTED, f"message type {mtype!r} is not supported from a node")
         raise HubError(UNSUPPORTED, "connection is closed")
 
     def reject(self, error: HubError) -> None:

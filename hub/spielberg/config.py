@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import os
 import tomllib
 from dataclasses import dataclass
@@ -18,6 +19,9 @@ mcp_port = 8766
 
 # Where sessions go when the agent doesn't pick a folder (keypad start).
 default_session_dir = "~/Videos/spielberg"
+
+# Seconds the hub waits for a phone to answer a command before reporting DEVICE_OFFLINE.
+command_timeout_s = 10
 """
 
 
@@ -26,6 +30,7 @@ class HubConfig:
     node_port: int = 8765
     mcp_port: int = 8766
     default_session_dir: Path = Path("~/Videos/spielberg").expanduser()
+    command_timeout_s: float = 10.0
     path: Path | None = None
 
 
@@ -51,10 +56,14 @@ def load_config(path: Path | None = None) -> HubConfig:
     session_dir = data.get("default_session_dir", "~/Videos/spielberg")
     if not isinstance(session_dir, str):
         raise ValueError(f"{path}: default_session_dir must be a string")
+    timeout = data.get("command_timeout_s", defaults.command_timeout_s)
+    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not math.isfinite(timeout) or timeout <= 0:
+        raise ValueError(f"{path}: command_timeout_s must be a positive number")
     return HubConfig(
         node_port=node_port,
         mcp_port=mcp_port,
         default_session_dir=Path(session_dir).expanduser(),
+        command_timeout_s=float(timeout),
         path=path,
     )
 
