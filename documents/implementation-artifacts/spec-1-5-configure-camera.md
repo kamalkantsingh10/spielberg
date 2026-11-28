@@ -5,6 +5,7 @@ created: '2026-11-28'
 status: 'in-progress'
 route: 'dispatch'
 review_loop_iteration: 0
+baseline_commit: '485e1de1bca27116b2235847721af018861f9adc'
 context:
   - '{project-root}/documents/implementation-artifacts/epic-1-context.md'
   - '{project-root}/protocol/README.md'
@@ -27,12 +28,13 @@ context:
 **Always:**
 - **MCP tool:**
   ```
-  configure_camera(device: str, lens: str|None, zoom: float|None, smooth: bool=True,
+  configure_camera(device: str, lens: str|None, zoom: float|None, zoom_duration_s: float=1.0,
                    focus_lock: bool|None, exposure_lock: bool|None, white_balance_lock: bool|None,
                    width: int|None, height: int|None, fps: float|None, codec: str|None)
   ```
   - `lens` is a lens id from the report (`ultra_wide`, `wide`, `telephoto`), which means "zoom to that lens's `zoom_factor`".
   - `zoom` is in user units (0.5 = ultra-wide, 1 = wide), matching the report's `zoom.min`/`max`/`stops`.
+  - **`zoom_duration_s` (Kamal, 2026-11-28: "zoom should come with a speed"):** how long the zoom or lens move takes, in seconds. `0` is an instant cut. It must be between 0 and 30, otherwise `UNSUPPORTED`.
   - Each lock: `true` locks at the current value, `false` returns to continuous auto, and `None` leaves it unchanged.
   - Only the fields given are changed. `lens` and `zoom` together is `UNSUPPORTED` ("give lens or zoom, not both").
   - It returns `{device, ok, applied}` or the AD-10 error.
@@ -40,11 +42,11 @@ context:
   - an unknown or offline device is `DEVICE_OFFLINE`;
   - a lens not in `lenses`, a zoom outside `[min, max]`, a lock not in `locks`, or a format, fps or codec not in `formats` is `UNSUPPORTED` with `device` set;
   - width, height, fps or codec while that device is recording (an open clip) is `INVALID_STATE`, and nothing is sent.
-- **Wire (AD-5):** `camera.configure` gains optional fields `zoom`, `smooth`, `locks {focus?, exposure?, white_balance?}`. The format fields become optional as a group: all four or none. The node replies `reply {ok, applied:{…}}`, where `applied` holds the values actually in effect (e.g. the clamped zoom).
+- **Wire (AD-5):** `camera.configure` gains optional fields `zoom`, `zoom_duration_s`, `locks {focus?, exposure?, white_balance?}`. The format fields become optional as a group: all four or none. The node replies `reply {ok, applied:{…}}`, where `applied` holds the values actually in effect (e.g. the clamped zoom).
   - New node→hub event `settings.changed {changes:{…}, source: "local"|"hub", age_ms?}`, sent when the zoom is changed on the phone itself (debounced to the final value, about 0.5 s).
   - Update `protocol/README.md` and the schemas.
 - **iOS:**
-  - **Zoom:** applied via `ramp(toVideoZoomFactor:withRate:)` when `smooth` is true, otherwise set directly. User units are converted with the first switch-over factor, as the UI already does. A lens change is the same as a zoom change, so the recording never stops.
+  - **Zoom:** if `zoom_duration_s` > 0, apply it via `ramp(toVideoZoomFactor:withRate:)` with rate = |log2(target/current)| / zoom_duration_s (AVFoundation's rate is in powers of two per second), so the move takes about that long. If it is 0 (or the rate is not finite), set `videoZoomFactor` directly. A new command cancels an ongoing ramp (`cancelVideoZoomRamp`). User units are converted with the first switch-over factor, as the UI already does. A lens change is the same as a zoom change, so the recording never stops.
   - **Locks:** `.locked` / `.continuousAuto` for focus and exposure, `.locked` / `.continuousAutoWhiteBalance` for white balance. Each is checked with `is…ModeSupported`; if unsupported, reply `UNSUPPORTED`.
   - **Format:** goes through the existing `configure` path, with its rollback. While recording it's refused with `INVALID_STATE` (defence in depth).
   - **Screen:** the status area shows the lock state (small "AF-L / AE-L / AWB-L" badges).
@@ -59,7 +61,7 @@ context:
 
 | Scenario | Input / State | Expected Output / Behavior | Error Handling |
 |----------|--------------|---------------------------|----------------|
-| Lens mid-record | recording, `lens:"telephoto"` | zoom ramps to 4×, clip continues; settings.changed in manifest | N/A |
+| Lens mid-record | recording, `lens:"telephoto", zoom_duration_s:3` | zoom ramps to 4× over about 3 s, clip continues; settings.changed in manifest | N/A |
 | Zoom | `zoom: 2.5` | applied 2.5 (or clamped value reported in `applied`) | N/A |
 | Out of range | `zoom: 100` / `lens:"macro"` | `UNSUPPORTED`, device named; nothing sent | N/A |
 | Format while recording | recording, `width/height/fps` | `INVALID_STATE`; recording untouched; nothing sent | N/A |
@@ -103,7 +105,7 @@ context:
 - Auto-approved (Kamal's standing instruction). Agent decisions:
   - Lens = zoom to the lens factor.
   - Locks are booleans.
-  - Zoom is in user units, smooth by default.
+  - Zoom is in user units. `zoom_duration_s` (default 1 s; 0 = instant) sets the speed, per Kamal.
   - Format fields all-or-none.
   - Local zoom taps are reported as settings.changed.
 
