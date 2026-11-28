@@ -28,3 +28,6 @@
 - source_spec: `documents/implementation-artifacts/spec-1-4-agent-records-session.md`
   summary: Route part events for an older, still-open session to that session's manifest (sessions kept by session_id) instead of treating them as stray.
   evidence: A new session created while old parts are open stray-stops late part.ended events, so the old manifest and clips.csv never get end times. Pairs with Epic 4 session recovery.
+- source_spec: none
+  summary: Next phase (Kamal, 2026-11-28): a motorised pan/tilt head driven by the hub, so the agent can frame off-centre, not just zoom.
+  evidence: Zoom only crops around the centre, so composition is limited to tightness. Explicitly out of scope for the current phase.

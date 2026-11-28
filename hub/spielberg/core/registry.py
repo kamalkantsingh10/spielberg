@@ -15,6 +15,7 @@ from enum import StrEnum
 from typing import Any
 
 from . import events as ev
+from .camera_settings import CameraSettings
 from .errors import INVALID_STATE, UNSUPPORTED, HubError
 from .events import EventLog
 from .ports import Clock
@@ -25,7 +26,7 @@ PROTOCOL_VERSION = f"{SUPPORTED_MAJOR}.0"
 ENVELOPE_KEYS = frozenset({"v", "type", "id"})
 
 # Node facts after the handshake, handed to the session core.
-NODE_EVENT_TYPES = frozenset({"part.started", "part.ended"})
+NODE_EVENT_TYPES = frozenset({"part.started", "part.ended", "settings.changed"})
 # Command answers. The adapter matches them to pending commands first; what's left is late.
 REPLY_TYPES = frozenset({"reply", "error"})
 
@@ -55,6 +56,8 @@ class Device:
     last_connected_hub_ns: int
     last_disconnected_hub_ns: int | None = None
     peer: str | None = None
+    # Format, zoom and locks in effect, as far as the hub knows (configure replies, settings.changed).
+    settings: CameraSettings = field(default_factory=CameraSettings)
     # Identifies the live connection, so a stale socket closing can't mark a reconnected device offline.
     conn_token: int | None = field(default=None, repr=False)
 
@@ -68,6 +71,7 @@ class Device:
             "peer": self.peer,
             "recording_state": copy.deepcopy(self.recording_state),
             "capabilities": copy.deepcopy(self.capabilities),
+            "settings": self.settings.to_dict(),
             "first_seen_hub_ns": self.first_seen_hub_ns,
             "last_connected_hub_ns": self.last_connected_hub_ns,
             "last_disconnected_hub_ns": self.last_disconnected_hub_ns,
@@ -94,7 +98,7 @@ class DeviceRegistry:
         self._node_ready_sink: Callable[[Device], None] | None = None
 
     def set_node_event_sink(self, sink: Callable[[Device, dict[str, Any]], None]) -> None:
-        """Where post-handshake node facts (part.started / part.ended) go: the session core."""
+        """Where post-handshake node facts (part.started / part.ended / settings.changed) go: the session core."""
         self._node_event_sink = sink
 
     def set_node_ready_sink(self, sink: Callable[[Device], None]) -> None:
@@ -146,6 +150,9 @@ class DeviceRegistry:
             device.app_version = hello["app_version"]
             device.recording_state = copy.deepcopy(hello["recording_state"])
             device.capabilities = capabilities
+            if device.conn_token != token:
+                # A new handshake (relaunch or reconnect): zoom and locks are unknown again.
+                device.settings = CameraSettings()
             device.connected = True
             device.last_connected_hub_ns = now
         device.peer = peer

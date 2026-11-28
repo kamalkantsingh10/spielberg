@@ -1,8 +1,8 @@
 import SwiftUI
 
 /// Recording screen: preview, hub connection state, recording status (recording
-/// is driven by the hub only; there is no local Record button), zoom stops,
-/// pinch-zoom and the device label.
+/// is driven by the hub only; there is no local Record button), lock badges, zoom
+/// stops, pinch-zoom and the device label.
 struct CameraView: View {
     @ObservedObject var hub: HubClient
     @StateObject private var camera = CameraController()
@@ -60,6 +60,7 @@ struct CameraView: View {
                 if !camera.formatLabel.isEmpty {
                     Text(camera.formatLabel)
                 }
+                lockBadges
                 if let status = camera.statusMessage {
                     Text(status)
                         .foregroundStyle(.yellow)
@@ -84,6 +85,26 @@ struct CameraView: View {
             }
         }
         .padding()
+    }
+
+    /// "AF-L / AE-L / AWB-L" for each lock that is on (set by the hub's configure_camera).
+    @ViewBuilder
+    private var lockBadges: some View {
+        let badges = [("AF-L", camera.focusLocked), ("AE-L", camera.exposureLocked),
+                      ("AWB-L", camera.whiteBalanceLocked)].filter { $0.1 }.map { $0.0 }
+        if !badges.isEmpty {
+            HStack(spacing: 4) {
+                ForEach(badges, id: \.self) { badge in
+                    Text(badge)
+                        .font(.caption2.weight(.bold))
+                        .foregroundStyle(.black)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1)
+                        .background(.yellow, in: RoundedRectangle(cornerRadius: 3))
+                }
+            }
+            .accessibilityElement(children: .combine)
+        }
     }
 
     /// Hub connection state plus the label control (tap to edit).

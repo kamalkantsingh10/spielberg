@@ -54,14 +54,15 @@ claude mcp add --transport http spielberg http://127.0.0.1:8766/mcp
 
 | Tool | What it does |
 | --- | --- |
-| `list_devices()` | Every phone that ever connected, with its capability report |
+| `list_devices()` | Every phone that ever connected, with its capability report and current settings |
 | `get_events(since_seq)` | Events after `since_seq`, in order (the guaranteed delivery path) |
 | `create_session(folder=None, planned_duration_s=14400)` | Makes `<folder>/<session_id>/` (absolute folder, default `default_session_dir`; `session_id` = local `YYYYMMDD-HHMMSS`, `-2`, `-3` if taken), sends every connected camera `camera.configure` (4K/30 HEVC or its best format), writes `manifest.json` + `clips.csv`. State `armed` |
 | `start_recording(name, devices=None, duration_s=None)` | Starts a named clip on those labels (`None` = every connected camera; `[]` is refused). A camera already recording gets `INVALID_STATE`. Each camera records `<name>_<label>_<NN>.mov`. With `duration_s` the hub stops them by itself (event `record.auto_stop`, retried with backoff up to every 5 s if the stop fails); a manual stop first cancels that. The first call moves the session to `recording` |
 | `stop_recording(devices=None)` | Stops those cameras. The session stays `recording` with an empty live set, so markers still work. With no session recording, `stop_recording([label])` stops a phone that reported an orphan recording (event `node.orphan_recording`) |
 | `add_marker(text)` | `{text, hub_ns}`, only while `recording` |
 | `end_session()` | Stops every live camera, then `ended`. From `armed` it cancels the session (no clips) |
-| `get_status()` | Session state, live set, segment, `manifest_error`, and each device's connection and current clip |
+| `configure_camera(device, lens=None, zoom=None, zoom_duration_s=1.0, focus_lock=None, exposure_lock=None, white_balance_lock=None, width=None, height=None, fps=None, codec=None)` | Lens, zoom, locks and/or format on one camera; only the fields given change. `lens` is a lens id from the report (= zoom to its `zoom_factor`); `zoom` is in user units (0.5 = ultra-wide, 1 = wide); lens or zoom, not both. `zoom_duration_s` is how long the move takes (0 = instant, max 30). Locks: `true` locks, `false` = continuous auto. The format is all four fields or none. Checked against the report first (`UNSUPPORTED`, nothing sent); a format change while that camera records is `INVALID_STATE`. Lens, zoom and locks work mid-recording. Returns `{device, ok, applied}` and records the change in the manifest's `settings_changes` (with a session) and as event `settings.changed` |
+| `get_status()` | Session state, live set, segment, `manifest_error`, and each device's connection, current clip and settings (format, zoom, locks) |
 
 Session calls queue on one lock (they never interleave or fail for being busy), and the
 per-device commands inside a call run concurrently. A camera that ends its clip by itself
@@ -82,6 +83,17 @@ Try a whole session against a running hub (with the phone or the fake node conne
 uv run python tools/session_demo.py --name test-shot                 # 10 s clip, marker, prints manifest + clips.csv
 uv run python tools/session_demo.py --name test-shot --duration 5    # the hub stops it after 5 s
 ```
+
+Reframe a camera mid-recording (Story 1.5): telephoto, wide, zoom 2.5, lock focus, then a
+1080p request that must return `INVALID_STATE`; prints the manifest's `settings_changes` and
+checks the clip stayed one file:
+
+```sh
+uv run python tools/camera_demo.py                     # --device iphone17 by default
+```
+
+Zoom changes made on the phone itself (zoom-stop taps, pinch) arrive as `settings.changed`
+with `source: "local"` and land in `settings_changes` too.
 
 The fake node answers commands like a phone: `--refuse record.start` makes it reply with an
 error, `--silent record.start` makes it never answer (the hub times out).
@@ -120,8 +132,9 @@ uv run pytest -q
 ```
 
 Core unit tests (state machine, registry and reconnect, event log, session model with live
-set, clip names, markers, wrong-state errors, cancel and auto-stop, the no-I/O import check)
-plus two integration tests that start the app on free ports: the handshake matrix, and the
+set, clip names, markers, wrong-state errors, cancel and auto-stop, configure_camera
+validation and settings state, the no-I/O import check) plus integration tests that start the app on free ports: the handshake matrix, and the
 session matrix with fake nodes (happy path, unknown device, refusal, timeout, auto-stop,
-cancel), checking `manifest.json` and `clips.csv` in a temp folder. `pyproject.toml` disables the ROS pytest plugins that
+cancel), and configure_camera mid-recording (lens, zoom, lock, refused 1080p, local zoom),
+checking `manifest.json` and `clips.csv` in a temp folder. `pyproject.toml` disables the ROS pytest plugins that
 leak in from `/opt/ros` on `PYTHONPATH`.

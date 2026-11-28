@@ -25,6 +25,7 @@ from datetime import timedelta
 from typing import Any, TypeVar
 
 from . import events as ev
+from .camera_settings import DEFAULT_ZOOM_DURATION_S, FORMAT_KEYS, applied_from_reply, build_configure
 from .errors import DEVICE_OFFLINE, INVALID_STATE, UNSUPPORTED, HubError
 from .events import EventLog
 from .ports import Cancellable, Clock, NodeLink, Scheduler, SessionDirExists, Storage, WallClock
@@ -179,6 +180,8 @@ class Session:
     # Clips the hub named, by file stem (without a node's _pN split suffix), and the NN counters.
     clips: dict[str, Clip] = field(default_factory=dict)
     clip_counts: dict[tuple[str, str], int] = field(default_factory=dict)
+    # Every applied camera settings change: {node_id, label, hub_ns, wall, source, changes}.
+    settings_changes: list[dict[str, Any]] = field(default_factory=list)
 
     def csv_rows(self) -> list[dict[str, str]]:
         return [p.csv_row() for seg in self.segments for p in seg.parts]
@@ -213,6 +216,7 @@ class Session:
             },
             "segments": [s.to_dict() for s in self.segments],
             "markers": copy.deepcopy(self.markers),
+            "settings_changes": copy.deepcopy(self.settings_changes),
         }
 
 
@@ -286,6 +290,8 @@ class SessionService:
                 result = await self._command(device, "camera.configure", fmt)
                 if result.get("ok"):
                     s.devices[device.node_id].configured = fmt
+                    self._settings_changed(device, "hub", dict(fmt), self._clock.monotonic_ns(),
+                                           self._wall.local_now().isoformat(timespec="milliseconds"))
                 return result
 
             results = await _each(cameras, configure)
@@ -452,6 +458,82 @@ class SessionService:
                 "not_stopped": still_live,
             }
 
+    async def configure_camera(
+        self,
+        device: str,
+        *,
+        lens: str | None = None,
+        zoom: float | None = None,
+        zoom_duration_s: float = DEFAULT_ZOOM_DURATION_S,
+        focus_lock: bool | None = None,
+        exposure_lock: bool | None = None,
+        white_balance_lock: bool | None = None,
+        width: int | None = None,
+        height: int | None = None,
+        fps: float | None = None,
+        codec: str | None = None,
+    ) -> dict[str, Any]:
+        """Lens, zoom, locks and/or format on one camera. Validated against its report before
+        anything is sent; the node's refusal is passed through. Works with or without a session;
+        with an active one the change also lands in the manifest's settings_changes."""
+        # The lock covers the checks and the state updates, not the node command: a slow zoom
+        # must not hold up stop, end or markers on other cameras. The node re-checks the state.
+        async with self._exclusive("configure_camera"):
+            d = self._registry.by_label(device) if isinstance(device, str) else None
+            if d is None or not d.connected:
+                raise HubError(DEVICE_OFFLINE, f"{device} is not connected", device=str(device))
+            body = build_configure(
+                d.capabilities, d.label, self._is_recording(d),
+                lens=lens, zoom=zoom, zoom_duration_s=zoom_duration_s,
+                focus_lock=focus_lock, exposure_lock=exposure_lock, white_balance_lock=white_balance_lock,
+                width=width, height=height, fps=fps, codec=codec,
+            )
+        try:
+            reply = await self._link.command(d.node_id, {"type": "camera.configure", **body})
+        except HubError as err:
+            async with self._exclusive("configure_camera"):
+                if err.code == DEVICE_OFFLINE and "zoom" in body:
+                    d.settings.zoom = None  # the node may or may not have applied it
+                e = self._result(d, "camera.configure", err)["error"]
+            raise HubError(e["code"], e["message"], device=d.label) from None
+        async with self._exclusive("configure_camera"):
+            self._result(d, "camera.configure", None)
+            applied = applied_from_reply(body, reply)
+            s = self.session
+            if s is not None and s.state is not State.ENDED and all(k in applied for k in FORMAT_KEYS):
+                sd = s.devices.setdefault(d.node_id, SessionDevice(d.label, d.capabilities.get("model")))
+                sd.configured = {k: applied[k] for k in FORMAT_KEYS}
+            self._settings_changed(d, "hub", applied, self._clock.monotonic_ns(),
+                                   self._wall.local_now().isoformat(timespec="milliseconds"),
+                                   zoom_duration_s=body.get("zoom_duration_s"))
+            return {"device": d.label, "ok": True, "applied": applied}
+
+    def _is_recording(self, device: Device) -> bool:
+        """An open clip on this device, as far as the hub knows (live set, open part, node report)."""
+        s = self.session
+        if s is not None and s.state is not State.ENDED:
+            if device.node_id in s.live or device.node_id in self._starting:
+                return True
+            if any(p.open and p.node_id == device.node_id for g in s.segments for p in g.parts):
+                return True
+        return bool(device.recording_state.get("recording"))
+
+    def _settings_changed(self, device: Device, source: str, changes: dict[str, Any], hub_ns: int, wall: str,
+                          zoom_duration_s: float | None = None) -> None:
+        """Record an applied change: device state, event log, and (active session) the manifest.
+        A change dated before the session was created (a queued local event) is logged only."""
+        device.settings.apply(changes)
+        entry: dict[str, Any] = {"node_id": device.node_id, "label": device.label, "hub_ns": hub_ns, "wall": wall,
+                                 "source": source, "changes": copy.deepcopy(changes)}
+        if zoom_duration_s is not None and "zoom" in changes:
+            entry["zoom_duration_s"] = zoom_duration_s
+        s = self.session
+        active = s is not None and s.state is not State.ENDED and hub_ns >= s.created_hub_ns
+        self._events.append(ev.SETTINGS_CHANGED, session_id=s.session_id if active and s else None, **entry)
+        if active and s is not None:
+            s.settings_changes.append(entry)
+            self._save(s)
+
     def status(self) -> dict[str, Any]:
         s = self.session
         open_parts: dict[str, Part] = {}
@@ -476,6 +558,7 @@ class SessionService:
                         else None
                     ),
                     "hello_recording_state": copy.deepcopy(d.recording_state),
+                    "settings": d.settings.to_dict(),
                 }
             )
         session = None
@@ -512,6 +595,9 @@ class SessionService:
         age_ms = msg.get("age_ms", 0)
         now = self._clock.monotonic_ns() - age_ms * 1_000_000
         wall = (self._wall.local_now() - timedelta(milliseconds=age_ms)).isoformat(timespec="milliseconds")
+        if mtype == "settings.changed":
+            self._settings_changed(device, msg["source"], msg["changes"], now, wall)
+            return
         if mtype == "part.started":
             device.recording_state = {"recording": True, "session_id": msg["session_id"],
                                       "segment_index": msg["segment_index"], "part": msg["part"]}

@@ -2,11 +2,23 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://spielberg.local/protocol/messages/camera.configure.schema.json",
   "title": "camera.configure (hub -> node)",
-  "description": "Set the recording format. The node applies it and answers reply {ok:true}, or error UNSUPPORTED when the combination is outside its capabilities.report, or INVALID_STATE while recording (AD-9). create_session sends one to every connected camera: 3840x2160 at 30 fps HEVC, or the highest format the node reports.",
+  "description": "Change the recording format, zoom and/or locks. Only the fields given change. The format fields (width, height, fps, codec) come all together or not at all; zoom and locks may change while recording (never stopping the clip), the format may not (INVALID_STATE). The node answers reply {ok:true, applied:{...}} with the values actually in effect (e.g. the clamped zoom), or error UNSUPPORTED when something is outside its capabilities.report or a lock mode is unsupported (AD-9). create_session sends a format-only one to every connected camera: 3840x2160 at 30 fps HEVC, or the highest format the node reports.",
   "allOf": [{ "$ref": "envelope.schema.json" }],
   "type": "object",
-  "required": ["v", "type", "id", "width", "height", "fps", "codec"],
+  "required": ["v", "type", "id"],
   "additionalProperties": false,
+  "dependentRequired": {
+    "width": ["height", "fps", "codec"],
+    "height": ["width", "fps", "codec"],
+    "fps": ["width", "height", "codec"],
+    "codec": ["width", "height", "fps"],
+    "zoom_duration_s": ["zoom"]
+  },
+  "anyOf": [
+    { "required": ["width"] },
+    { "required": ["zoom"] },
+    { "required": ["locks"] }
+  ],
   "properties": {
     "v": true,
     "type": { "const": "camera.configure" },
@@ -14,6 +26,44 @@
     "width": { "type": "integer", "minimum": 1 },
     "height": { "type": "integer", "minimum": 1 },
     "fps": { "type": "number", "exclusiveMinimum": 0 },
-    "codec": { "enum": ["hevc", "h264", "prores"] }
+    "codec": { "enum": ["hevc", "h264", "prores"] },
+    "zoom": {
+      "type": "number",
+      "exclusiveMinimum": 0,
+      "description": "Target zoom in user units (0.5 = ultra-wide, 1 = wide), the units of capabilities.report zoom.min/max/stops. A lens change is a zoom to that lens's zoom_factor."
+    },
+    "zoom_duration_s": {
+      "type": "number",
+      "minimum": 0,
+      "maximum": 30,
+      "description": "How long the zoom move takes, in seconds; 0 is an instant cut. Default 1 when absent."
+    },
+    "locks": { "$ref": "#/$defs/locks" }
+  },
+  "$defs": {
+    "locks": {
+      "type": "object",
+      "additionalProperties": false,
+      "minProperties": 1,
+      "description": "true locks at the current value, false returns to continuous auto; absent leaves it unchanged.",
+      "properties": {
+        "focus": { "type": "boolean" },
+        "exposure": { "type": "boolean" },
+        "white_balance": { "type": "boolean" }
+      }
+    },
+    "settings": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Camera settings in effect: any subset of format, zoom (user units) and locks.",
+      "properties": {
+        "width": { "type": "integer", "minimum": 1 },
+        "height": { "type": "integer", "minimum": 1 },
+        "fps": { "type": "number", "exclusiveMinimum": 0 },
+        "codec": { "enum": ["hevc", "h264", "prores"] },
+        "zoom": { "type": "number", "exclusiveMinimum": 0 },
+        "locks": { "$ref": "#/$defs/locks" }
+      }
+    }
   }
 }

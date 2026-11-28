@@ -1,0 +1,44 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://spielberg.local/protocol/messages/settings.changed.schema.json",
+  "title": "settings.changed (node -> hub)",
+  "description": "Camera settings changed on the node itself (source local, e.g. a zoom tap or pinch on the phone, debounced to the final value after about 0.5 s). changes holds the new values. The hub records it in the manifest's settings_changes and the event log; hub-driven changes are recorded by the hub itself from the camera.configure reply, so a node only sends source local.",
+  "allOf": [
+    {
+      "$ref": "envelope.schema.json"
+    }
+  ],
+  "type": "object",
+  "required": [
+    "v",
+    "type",
+    "id",
+    "changes",
+    "source"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "v": true,
+    "type": {
+      "const": "settings.changed"
+    },
+    "id": true,
+    "changes": {
+      "allOf": [
+        {
+          "$ref": "camera.configure.schema.json#/$defs/settings"
+        }
+      ],
+      "minProperties": 1
+    },
+    "source": {
+      "const": "local",
+      "description": "Always local: hub-driven changes are recorded by the hub itself from the camera.configure reply."
+    },
+    "age_ms": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Optional: ms between the change on the node and it being sent (events queued during a link outage). The hub subtracts it from the arrival time."
+    }
+  }
+}

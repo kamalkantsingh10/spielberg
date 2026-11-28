@@ -43,7 +43,8 @@ phone under Settings → General → VPN & Device Management.
 - **Orientation:** the clip takes the phone's orientation at the moment
   recording starts and keeps it until it stops.
 - The top label shows the active format, for example
-  `3840×2160 · 30 fps · HEVC`, and any status or error text.
+  `3840×2160 · 30 fps · HEVC`, and any status or error text. Under it, yellow
+  `AF-L` / `AE-L` / `AWB-L` badges show which locks the hub has turned on.
 - The screen stays awake while the hub is connected or a recording runs. A
   phone call or sending the app to the background stops the recording and
   finalizes the file ("recording stopped: interrupted"); the hub gets the
@@ -71,10 +72,17 @@ The top label shows the link state:
 | `network permission denied` | Local Network is off for Spielberg. Turn it on in Settings → Privacy & Security → Local Network, then come back to the app. |
 
 After the handshake the app runs the hub's commands: `camera.configure`
-(applies size, fps and codec, or `UNSUPPORTED` if the camera doesn't report
-that combination; `INVALID_STATE` while recording), `record.start` (records
+(any of: size, fps and codec together, refused with `INVALID_STATE` while
+recording; zoom in user units, ramped over `zoom_duration_s` with
+`ramp(toVideoZoomFactor:withRate:)` at rate |log2(target/current)| ÷ duration,
+or set directly when it is 0; focus / exposure / white-balance locks,
+`.locked` or continuous auto, `UNSUPPORTED` if the mode isn't supported;
+replies with `applied`, the values in effect), `record.start` (records
 the exact file name the hub sends) and `record.stop`. It answers each with
 `reply` or `error` and sends `part.started` / `part.ended` (with the file size).
+Lens and zoom changes from the hub never swap the capture input, so the clip
+keeps going. A zoom-stop tap or pinch on the phone itself is sent as
+`settings.changed` (`source: "local"`), debounced to the final value (~0.5 s).
 If the link is down when a part event happens, the event is kept and sent after
 the next reconnect. A dropped link never stops a recording.
 
@@ -173,3 +181,11 @@ Still to check by hand on the phone (Story 1.4):
 - [ ] There is no Record button; the status line shows `idle` when not recording.
 - [ ] `--duration 5` stops the phone by itself after about 5 s.
 - [ ] Stopping the hub mid-clip keeps the phone recording.
+
+Still to check by hand on the phone (Story 1.5):
+
+- [ ] With the hub restarted and the app reinstalled, `tools/camera_demo.py`
+      ramps to telephoto over about 3 s, back to wide, cuts to 2.5×, shows
+      `AF-L`, gets `INVALID_STATE` for 1080p, and the clip is one file.
+- [ ] A zoom-stop tap on the phone shows up in the manifest's
+      `settings_changes` with `source: "local"`.

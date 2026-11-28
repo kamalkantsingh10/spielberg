@@ -12,13 +12,14 @@ the same change as every implementation it affects.
 | `messages/hello.ack.schema.json` | Hub's reply to a valid hello |
 | `messages/capabilities.report.schema.json` | Second frame, node -> hub: what the hardware really does |
 | `messages/error.schema.json` | Error reply, wraps the AD-10 shape. Also a node's failure answer to a command (same `id`) |
-| `messages/camera.configure.schema.json` | hub -> node: `{width, height, fps, codec}`; `UNSUPPORTED` outside the report, `INVALID_STATE` while recording |
+| `messages/camera.configure.schema.json` | hub -> node: any of format `{width, height, fps, codec}` (all four or none), `zoom` + `zoom_duration_s`, `locks {focus?, exposure?, white_balance?}`; `UNSUPPORTED` outside the report, `INVALID_STATE` for a format change while recording |
 | `messages/record.start.schema.json` | hub -> node: `{session_id, segment_index, filename}`; the node records exactly that file |
 | `messages/record.stop.schema.json` | hub -> node: `{session_id}`; ok if not recording; a different session's (orphan) recording is stopped too |
-| `messages/reply.schema.json` | node -> hub: `{ok: true}` under the command's `id` |
+| `messages/reply.schema.json` | node -> hub: `{ok: true, applied?}` under the command's `id`; `applied` = the camera.configure values in effect |
+| `messages/settings.changed.schema.json` | node -> hub: `{changes, source: "local", age_ms?}` when settings change on the phone itself (zoom taps) |
 | `messages/part.started.schema.json` | node -> hub: `{session_id, segment_index, part, filename, start_device_ns?, age_ms?}` |
 | `messages/part.ended.schema.json` | node -> hub: `{session_id, segment_index, part, filename, bytes, end_device_ns?, age_ms?}` |
-| `manifest.schema.json` | `manifest.json` in each session folder: session, devices by `node_id`, state history, segments -> parts (named clips), markers |
+| `manifest.schema.json` | `manifest.json` in each session folder: session, devices by `node_id`, state history, segments -> parts (named clips), markers, settings_changes |
 | `errors.json` | The AD-10 error object `{code, message, device?}` and the list of codes |
 | `http.md` | HTTP routes for binaries (snapshots, clip uploads) |
 | `examples/` | Example frames, e.g. the real iPhone 17 Pro `capabilities.report` captured from the phone on 2026-11-28 (schema-tested in `hub/tests/`) |
@@ -51,8 +52,8 @@ Message file names are `<type>.schema.json`.
 After the handshake the hub sends commands on the same socket. The node answers each one with
 `reply {ok: true}` or `error {code, message}`, carrying the command's `id`. The hub waits
 `command_timeout_s` (hub.toml, default 10 s); no answer counts as `DEVICE_OFFLINE`, and a late
-answer is logged as `node.reply_unmatched`. Node events (`part.started`, `part.ended`) carry
-their own fresh `id`.
+answer is logged as `node.reply_unmatched`. Node events (`part.started`, `part.ended`,
+`settings.changed`) carry their own fresh `id`.
 
 - `record.start` / `record.stop`: the node sends `part.started` (or `part.ended`) first, then
   the `reply`. A node that loses the link keeps recording (AD-13) and sends any part events it
@@ -70,6 +71,34 @@ their own fresh `id`.
   and ends at the `hub_ns` when `part.ended` arrives (`start_hub_ns` / `end_hub_ns` in the
   manifest, plus `start_wall` / `end_wall` in local ISO-8601). `start_device_ns` /
   `end_device_ns` are optional raw node values (iOS: host time) and nothing depends on them.
+
+### Camera settings (`camera.configure`)
+
+Only the fields given change. The hub validates every request against the capability report
+before sending it (`configure_camera` tool), and the node checks again.
+
+- **Format:** `width`, `height`, `fps`, `codec` all together or not at all. Refused with
+  `INVALID_STATE` while recording (the file would have to stop).
+- **Zoom:** `zoom` in user units (0.5 = ultra-wide, 1 = wide; the report's `zoom.min/max/stops`).
+  A lens change is a zoom to that lens's `zoom_factor`, so the recording never stops (the capture
+  input is never swapped). `zoom_duration_s` (0 to 30, default 1) is how long the move takes;
+  `0` is an instant cut. A new command cancels a ramp in progress.
+- **Locks:** `locks {focus?, exposure?, white_balance?}`: `true` locks at the current value, `false`
+  returns to continuous auto. A mode the camera doesn't support is `UNSUPPORTED`.
+- The node replies `reply {ok: true, applied: {...}}` with the values actually in effect (e.g. the
+  clamped zoom). The hub records each applied change as a `settings_changes` entry in the manifest
+  (`source: "hub"`, plus `zoom_duration_s` for a zoom; the create_session default format too) and as event `settings.changed`. Nodes only send `source: "local"`.
+- A zoom changed on the phone itself (zoom-stop tap, pinch) is sent as
+  `settings.changed {changes: {zoom}, source: "local"}`, debounced to the final value (~0.5 s);
+  queued during an outage like part events, with `age_ms`.
+
+```json
+{"v":"1.0","type":"camera.configure","id":"c4","zoom":4.0,"zoom_duration_s":3.0}
+{"v":"1.0","type":"reply","id":"c4","ok":true,"applied":{"zoom":4}}
+{"v":"1.0","type":"camera.configure","id":"c5","locks":{"focus":true}}
+{"v":"1.0","type":"reply","id":"c5","ok":true,"applied":{"locks":{"focus":true}}}
+{"v":"1.0","type":"settings.changed","id":"e3","changes":{"zoom":2},"source":"local"}
+```
 
 `session_id` is the hub's local `YYYYMMDD-HHMMSS`, with `-2`, `-3` ... when that folder already
 exists (a new session in the same second).

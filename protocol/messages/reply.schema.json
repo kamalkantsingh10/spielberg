@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://spielberg.local/protocol/messages/reply.schema.json",
   "title": "reply (node -> hub)",
-  "description": "Success answer to a hub command; carries the command's id. A failure is an error message with the command's id instead.",
+  "description": "Success answer to a hub command; carries the command's id. A failure is an error message with the command's id instead. camera.configure replies carry applied: the values actually in effect for the fields it changed (e.g. the clamped zoom).",
   "allOf": [{ "$ref": "envelope.schema.json" }],
   "type": "object",
   "required": ["v", "type", "id", "ok"],
@@ -11,6 +11,7 @@
     "v": true,
     "type": { "const": "reply" },
     "id": true,
-    "ok": { "const": true }
+    "ok": { "const": true },
+    "applied": { "$ref": "camera.configure.schema.json#/$defs/settings" }
   }
 }

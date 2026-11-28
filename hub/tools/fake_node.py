@@ -8,8 +8,9 @@
     uv run python tools/fake_node.py --refuse record.start   # answer that command with an error
     uv run python tools/fake_node.py --silent record.start   # never answer it (hub times out)
 
-After the handshake it answers camera.configure, record.start and record.stop like a phone
-(part.started / part.ended, using the exact file name the hub sends in record.start).
+After the handshake it answers camera.configure (format, zoom, locks; reply applied {...}),
+record.start and record.stop like a phone (part.started / part.ended, using the exact file name
+the hub sends in record.start). Format changes while recording get INVALID_STATE.
 """
 
 from __future__ import annotations
@@ -85,6 +86,8 @@ class FakeCamera:
         self.recording: dict[str, Any] | None = None
         self.files: set[tuple[str, str]] = set()  # (session_id, filename): the per-session folders
         self.configured: dict[str, Any] | None = None
+        self.zoom = 1.0
+        self.locks: dict[str, bool] = {}
         self.received: list[dict[str, Any]] = []
 
     def recording_state(self) -> dict[str, Any]:
@@ -102,18 +105,30 @@ class FakeCamera:
         if mtype in self.refuse:
             return [_error(mid, "UNSUPPORTED", f"{self.label} refuses {mtype} (--refuse)")]
         if mtype == "camera.configure":
-            if self.recording is not None:
-                return [_error(mid, "INVALID_STATE", "cannot change the format while recording")]
             caps = capabilities_report()
-            ok = any(
-                f["width"] == msg["width"] and f["height"] == msg["height"]
-                and msg["fps"] in f["fps"] and msg["codec"] in f["codecs"]
-                for f in caps["formats"]
-            )
-            if not ok:
-                return [_error(mid, "UNSUPPORTED", "format is not in the capabilities report")]
-            self.configured = {k: msg[k] for k in ("width", "height", "fps", "codec")}
-            return [_frame("reply", ok=True) | {"id": mid}]
+            applied: dict[str, Any] = {}
+            if "width" in msg:
+                if self.recording is not None:
+                    return [_error(mid, "INVALID_STATE", "cannot change the format while recording")]
+                ok = any(
+                    f["width"] == msg["width"] and f["height"] == msg["height"]
+                    and msg["fps"] in f["fps"] and msg["codec"] in f["codecs"]
+                    for f in caps["formats"]
+                )
+                if not ok:
+                    return [_error(mid, "UNSUPPORTED", "format is not in the capabilities report")]
+                self.configured = {k: msg[k] for k in ("width", "height", "fps", "codec")}
+                applied.update(self.configured)
+            if "locks" in msg:
+                if any(k not in caps["locks"] for k in msg["locks"]):
+                    return [_error(mid, "UNSUPPORTED", "lock mode not supported")]
+                self.locks.update(msg["locks"])
+                applied["locks"] = dict(msg["locks"])
+            if "zoom" in msg:
+                # Clamped to the hardware range, like the phone.
+                self.zoom = min(max(msg["zoom"], caps["zoom"]["min"]), caps["zoom"]["max"])
+                applied["zoom"] = self.zoom
+            return [_frame("reply", ok=True, applied=applied) | {"id": mid}]
         if mtype == "record.start":
             if self.recording is not None:
                 return [_error(mid, "INVALID_STATE", "already recording")]
@@ -139,6 +154,11 @@ class FakeCamera:
                            part=r["part"], filename=r["filename"], end_device_ns=end, bytes=nbytes)
             return [ended, _frame("reply", ok=True) | {"id": mid}]
         return []  # unknown frames are ignored, like the phone
+
+    def local_zoom(self, zoom: float) -> dict[str, Any]:
+        """The settings.changed a phone sends after a zoom tap on its own screen."""
+        self.zoom = zoom
+        return _frame("settings.changed", changes={"zoom": zoom}, source="local")
 
 
 async def serve_commands(ws: Any, camera: FakeCamera) -> None:

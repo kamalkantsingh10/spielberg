@@ -7,7 +7,8 @@ import UIKit
 /// `ws://<host>:<port>/node`, sends `hello`, waits for `hello.ack`, then sends
 /// the `capabilities.report`. After that it runs hub commands (`camera.configure`,
 /// `record.start`, `record.stop`), answering each with `reply` or `error` under the
-/// command's id, and forwards the camera's `part.started` / `part.ended`. On close or
+/// command's id, and forwards the camera's `part.started` / `part.ended` and local
+/// `settings.changed` (zoom taps and pinches on the phone). On close or
 /// failure it reconnects with backoff (1, 2, 4… capped at 10 s). A dropped link never
 /// stops a recording (AD-13); part events from while it was down are sent on reconnect.
 ///
@@ -92,7 +93,7 @@ final class HubClient: NSObject, ObservableObject {
         guard !started else { return }
         started = true
         self.camera = camera
-        camera.onPartEvent = { [weak self] body in self?.sendNodeEvent(body) }
+        camera.onNodeEvent = { [weak self] body in self?.sendNodeEvent(body) }
         status = .searching
         loadNodeID()
         notificationToken = NotificationCenter.default.addObserver(
@@ -372,11 +373,39 @@ final class HubClient: NSObject, ObservableObject {
         let done: (CameraController.NodeError?) -> Void = { [weak self] error in self?.answer(id, error, on: task) }
         switch type {
         case "camera.configure":
-            guard let width = frame["width"] as? Int, let height = frame["height"] as? Int,
-                  let fps = (frame["fps"] as? NSNumber)?.doubleValue, let codec = frame["codec"] as? String else {
-                return done(.unsupported("camera.configure needs width, height, fps and codec"))
+            // Format fields come all together or not at all; zoom and locks are optional.
+            let formatKeys = ["width", "height", "fps", "codec"]
+            let given = formatKeys.filter { frame[$0] != nil }
+            var format: CameraController.FormatRequest?
+            if !given.isEmpty {
+                guard let width = frame["width"] as? Int, let height = frame["height"] as? Int,
+                      let fps = (frame["fps"] as? NSNumber)?.doubleValue, let codec = frame["codec"] as? String else {
+                    return done(.unsupported("give width, height, fps and codec together"))
+                }
+                format = .init(width: width, height: height, fps: fps, codec: codec)
             }
-            camera.configure(width: width, height: height, fps: fps, codec: codec, completion: done)
+            let zoom = (frame["zoom"] as? NSNumber)?.doubleValue
+            if let zoom, !zoom.isFinite || zoom <= 0 {
+                return done(.unsupported("zoom must be a positive number"))
+            }
+            let duration = (frame["zoom_duration_s"] as? NSNumber)?.doubleValue ?? 1
+            guard duration.isFinite, duration >= 0, duration <= 30 else {
+                return done(.unsupported("zoom_duration_s must be between 0 and 30"))
+            }
+            var locks: [String: Bool] = [:]
+            for (key, value) in frame["locks"] as? [String: Any] ?? [:] {
+                guard ["focus", "exposure", "white_balance"].contains(key), let flag = value as? Bool else {
+                    return done(.unsupported("unknown lock \(key)"))
+                }
+                locks[key] = flag
+            }
+            guard format != nil || zoom != nil || !locks.isEmpty else {
+                return done(.unsupported("camera.configure has nothing to change"))
+            }
+            camera.configureCamera(format: format, zoom: zoom, zoomDuration: duration, locks: locks) {
+                [weak self] error, applied in
+                self?.answer(id, error, applied: applied, on: task)
+            }
         case "record.start":
             guard let sessionID = frame["session_id"] as? String, let segment = frame["segment_index"] as? Int,
                   let filename = frame["filename"] as? String else {
@@ -393,15 +422,18 @@ final class HubClient: NSObject, ObservableObject {
         }
     }
 
-    /// `reply {ok:true}` or `error {code, message}`, carrying the command's id.
-    private func answer(_ id: String, _ error: CameraController.NodeError?, on task: URLSessionWebSocketTask) {
+    /// `reply {ok:true, applied?}` or `error {code, message}`, carrying the command's id.
+    private func answer(_ id: String, _ error: CameraController.NodeError?, applied: [String: Any]? = nil,
+                        on task: URLSessionWebSocketTask) {
         guard socket === task else { return } // the link dropped; the hub has timed this out
         if let error {
             lastError = "\(error.code): \(error.message)"
             send(["v": "1.0", "type": "error", "id": id,
                   "error": ["code": error.code, "message": error.message]], on: task)
         } else {
-            send(["v": "1.0", "type": "reply", "id": id, "ok": true], on: task)
+            var reply: [String: Any] = ["v": "1.0", "type": "reply", "id": id, "ok": true]
+            if let applied { reply["applied"] = applied }
+            send(reply, on: task)
         }
     }
 

@@ -64,9 +64,22 @@ final class CameraController: NSObject, ObservableObject, @unchecked Sendable {
     @Published private(set) var zoomStops: [CGFloat] = []
     /// True once the session is configured and running (the hub link starts then).
     @Published private(set) var isSessionReady = false
+    /// Lock state for the AF-L / AE-L / AWB-L badges (as last applied).
+    @Published private(set) var focusLocked = false
+    @Published private(set) var exposureLocked = false
+    @Published private(set) var whiteBalanceLocked = false
 
-    /// `part.started` / `part.ended` bodies for the hub (main queue). Set by `HubClient`.
-    var onPartEvent: (([String: Any]) -> Void)?
+    /// Node event bodies for the hub (main queue): `part.started`, `part.ended` and
+    /// `settings.changed` (local zoom changes). Set by `HubClient`.
+    var onNodeEvent: (([String: Any]) -> Void)?
+
+    /// The format part of a `camera.configure` (all four fields or none).
+    struct FormatRequest {
+        let width: Int
+        let height: Int
+        let fps: Double
+        let codec: String
+    }
 
     let session = AVCaptureSession()
 
@@ -88,6 +101,9 @@ final class CameraController: NSObject, ObservableObject, @unchecked Sendable {
     private var stopReasonInterrupted = false
     private var active: ActiveRecording?
     private var hubConnected = false
+    /// Debounced report of a local zoom change (zoom-stop tap or pinch) to the hub.
+    private var localZoomReport: DispatchWorkItem?
+    private static let localZoomDebounce: TimeInterval = 0.5
 
     var isRecordingActive: Bool { recordingState != .idle }
 
@@ -344,68 +360,224 @@ final class CameraController: NSObject, ObservableObject, @unchecked Sendable {
 
     // MARK: Hub commands (called on main, completions on main)
 
-    /// `camera.configure`: applies size, fps and codec, or UNSUPPORTED when the
-    /// combination isn't something this camera reports; INVALID_STATE while recording.
-    func configure(width: Int, height: Int, fps: Double, codec: String,
-                   completion: @escaping (NodeError?) -> Void) {
-        let finish: (NodeError?) -> Void = { error in DispatchQueue.main.async { completion(error) } }
+    /// `camera.configure`: format (all four fields or none), zoom (user units, ramped over
+    /// `zoomDuration` seconds, 0 = instant) and locks (true = locked, false = continuous auto).
+    /// Zoom and locks work mid-recording (no input swap, so the file continues); a format
+    /// change while recording is INVALID_STATE. An unsupported lock mode or format is
+    /// UNSUPPORTED; if a zoom or lock step fails after the format was applied, the previous
+    /// format is put back. The completion gets the values actually in effect (`applied`),
+    /// e.g. the clamped zoom, and after a format change the real fps and zoom.
+    func configureCamera(format: FormatRequest?, zoom: Double?, zoomDuration: Double, locks: [String: Bool],
+                         completion: @escaping (NodeError?, [String: Any]) -> Void) {
+        let finish: (NodeError?) -> Void = { error in DispatchQueue.main.async { completion(error, [:]) } }
+        if zoom != nil {
+            // A hub zoom supersedes a pending local report (it would carry a stale target).
+            localZoomReport?.cancel()
+            localZoomReport = nil
+        }
         sessionQueue.async {
             guard self.isConfigured, let device = self.videoDevice else {
                 return finish(.invalidState("camera not ready"))
             }
-            guard !self.movieOutput.isRecording else {
+            if format != nil, self.movieOutput.isRecording {
                 return finish(.invalidState("format, fps and codec cannot change while recording"))
             }
-            let codecType: AVVideoCodecType
-            switch codec {
-            case "hevc": codecType = .hevc
-            case "h264": codecType = .h264
-            case "prores": codecType = .proRes422
-            default: return finish(.unsupported("codec \(codec) is not supported"))
+            func lockError() -> NodeError? {
+                for (name, locked) in locks where !Self.isLockModeSupported(name, locked: locked, on: device) {
+                    return .unsupported("\(name) \(locked ? "lock" : "auto mode") is not supported on this camera")
+                }
+                return nil
             }
-            let candidates = device.formats.filter { format in
-                let dims = CMVideoFormatDescriptionGetDimensions(format.formatDescription)
-                return Int(dims.width) == width && Int(dims.height) == height
-                    && format.videoSupportedFrameRateRanges.contains {
-                        $0.minFrameRate <= fps + 0.01 && fps <= $0.maxFrameRate + 0.01
-                    }
+            if let error = lockError() { return finish(error) }
+            var applied: [String: Any] = [:]
+            var newLabel: String?
+            var newStops: [CGFloat]?
+            // Taken before a format change, so a later zoom or lock failure can put it back.
+            let snapshot = format != nil ? self.formatSnapshot(of: device) : nil
+            let fail: (NodeError) -> Void = { error in
+                if let snapshot { self.restore(snapshot, on: device) }
+                finish(error)
             }
-            guard let format = candidates.enumerated().sorted(by: { a, b in
-                let ra = Self.pixelRank(a.element), rb = Self.pixelRank(b.element)
-                return ra != rb ? ra > rb : a.offset < b.offset
-            }).first?.element else {
-                return finish(.unsupported("\(width)x\(height) at \(fps) fps is not in the capabilities report"))
+            if let format {
+                if let error = self.applyFormat(format, on: device) { return finish(error) }
+                // Lock support is checked again against the format now in effect.
+                if let error = lockError() { return fail(error) }
+                let dims = CMVideoFormatDescriptionGetDimensions(device.activeFormat.formatDescription)
+                let minDuration = device.activeVideoMinFrameDuration
+                applied["width"] = Int(dims.width)
+                applied["height"] = Int(dims.height)
+                applied["fps"] = minDuration.isValid && minDuration.value > 0
+                    ? Self.round2(Double(minDuration.timescale) / Double(minDuration.value)) : format.fps
+                applied["codec"] = format.codec
+                // A new format can reset the zoom: report what is in effect.
+                applied["zoom"] = Self.round2(Double(device.videoZoomFactor / Self.userZoomReference(device)))
+                newLabel = Self.formatLabel(device: device,
+                                            codecName: format.codec == "h264" ? "H.264" : format.codec.uppercased())
+                newStops = Self.zoomStops(for: device)
             }
-            // Codec availability depends on the active format, so it can only be checked after
-            // applying it; on a refusal the previous format and frame rate are put back.
-            let previous = (device.activeFormat, device.activeVideoMinFrameDuration, device.activeVideoMaxFrameDuration)
-            func apply(_ f: AVCaptureDevice.Format, _ minDuration: CMTime, _ maxDuration: CMTime) throws {
-                try device.lockForConfiguration()
-                device.activeFormat = f
-                device.activeVideoMinFrameDuration = minDuration
-                device.activeVideoMaxFrameDuration = maxDuration
+            if zoom != nil || !locks.isEmpty {
+                do {
+                    try device.lockForConfiguration()
+                } catch {
+                    return fail(.unsupported("could not configure the camera: \(error.localizedDescription)"))
+                }
+                if let zoom {
+                    let reference = Self.userZoomReference(device)
+                    let target = Self.clampZoom(CGFloat(zoom) * reference, for: device)
+                    Self.moveZoom(device, to: target, duration: zoomDuration)
+                    applied["zoom"] = Self.round2(Double(target / reference))
+                }
+                var appliedLocks: [String: Bool] = [:]
+                for (name, locked) in locks {
+                    Self.setLock(name, locked: locked, on: device)
+                    appliedLocks[name] = Self.isLocked(name, on: device)
+                }
                 device.unlockForConfiguration()
+                if !appliedLocks.isEmpty { applied["locks"] = appliedLocks }
             }
-            let duration = CMTime(value: 1000, timescale: CMTimeScale((fps * 1000).rounded()))
-            do {
-                try apply(format, duration, duration)
-            } catch {
-                return finish(.unsupported("could not apply the format: \(error.localizedDescription)"))
-            }
-            guard let connection = self.movieOutput.connection(with: .video),
-                  self.movieOutput.availableVideoCodecTypes.contains(codecType) else {
-                try? apply(previous.0, previous.1, previous.2)
-                return finish(.unsupported("codec \(codec) is not available for \(width)x\(height)"))
-            }
-            self.movieOutput.setOutputSettings([AVVideoCodecKey: codecType], for: connection)
-            let label = Self.formatLabel(device: device, codecName: codec == "h264" ? "H.264" : codec.uppercased())
-            let stops = Self.zoomStops(for: device)
+            let focus = device.focusMode == .locked
+            let exposure = device.exposureMode == .locked
+            let whiteBalance = device.whiteBalanceMode == .locked
+            let result = applied
             DispatchQueue.main.async {
-                self.formatLabel = label
-                self.zoomStops = stops
-                completion(nil)
+                if let newLabel { self.formatLabel = newLabel }
+                if let newStops { self.zoomStops = newStops }
+                self.focusLocked = focus
+                self.exposureLocked = exposure
+                self.whiteBalanceLocked = whiteBalance
+                completion(nil, result)
             }
         }
+    }
+
+    /// The format, frame rate and codec in effect (session queue), for a rollback.
+    private struct FormatSnapshot {
+        let format: AVCaptureDevice.Format
+        let minDuration: CMTime
+        let maxDuration: CMTime
+        let codec: Any?
+    }
+
+    private func formatSnapshot(of device: AVCaptureDevice) -> FormatSnapshot {
+        let codec = movieOutput.connection(with: .video).flatMap { movieOutput.outputSettings(for: $0)[AVVideoCodecKey] }
+        return FormatSnapshot(format: device.activeFormat, minDuration: device.activeVideoMinFrameDuration,
+                              maxDuration: device.activeVideoMaxFrameDuration, codec: codec)
+    }
+
+    private func restore(_ snapshot: FormatSnapshot, on device: AVCaptureDevice) {
+        if (try? device.lockForConfiguration()) != nil {
+            device.activeFormat = snapshot.format
+            device.activeVideoMinFrameDuration = snapshot.minDuration
+            device.activeVideoMaxFrameDuration = snapshot.maxDuration
+            device.unlockForConfiguration()
+        }
+        if let codec = snapshot.codec, let connection = movieOutput.connection(with: .video) {
+            movieOutput.setOutputSettings([AVVideoCodecKey: codec], for: connection)
+        }
+    }
+
+    /// Applies size and fps, then the codec (session queue). UNSUPPORTED when the
+    /// combination isn't something this camera has; on a codec refusal the previous
+    /// format and frame rate are put back.
+    private func applyFormat(_ request: FormatRequest, on device: AVCaptureDevice) -> NodeError? {
+        let (width, height, fps, codec) = (request.width, request.height, request.fps, request.codec)
+        let codecType: AVVideoCodecType
+        switch codec {
+        case "hevc": codecType = .hevc
+        case "h264": codecType = .h264
+        case "prores": codecType = .proRes422
+        default: return .unsupported("codec \(codec) is not supported")
+        }
+        let candidates = device.formats.filter { format in
+            let dims = CMVideoFormatDescriptionGetDimensions(format.formatDescription)
+            return Int(dims.width) == width && Int(dims.height) == height
+                && format.videoSupportedFrameRateRanges.contains {
+                    $0.minFrameRate <= fps + 0.01 && fps <= $0.maxFrameRate + 0.01
+                }
+        }
+        guard let format = candidates.enumerated().sorted(by: { a, b in
+            let ra = Self.pixelRank(a.element), rb = Self.pixelRank(b.element)
+            return ra != rb ? ra > rb : a.offset < b.offset
+        }).first?.element else {
+            return .unsupported("\(width)x\(height) at \(fps) fps is not in the capabilities report")
+        }
+        // Codec availability depends on the active format, so it can only be checked after
+        // applying it; on a refusal the previous format and frame rate are put back.
+        let previous = (device.activeFormat, device.activeVideoMinFrameDuration, device.activeVideoMaxFrameDuration)
+        func apply(_ f: AVCaptureDevice.Format, _ minDuration: CMTime, _ maxDuration: CMTime) throws {
+            try device.lockForConfiguration()
+            device.activeFormat = f
+            device.activeVideoMinFrameDuration = minDuration
+            device.activeVideoMaxFrameDuration = maxDuration
+            device.unlockForConfiguration()
+        }
+        let duration = CMTime(value: 1000, timescale: CMTimeScale((fps * 1000).rounded()))
+        do {
+            try apply(format, duration, duration)
+        } catch {
+            return .unsupported("could not apply the format: \(error.localizedDescription)")
+        }
+        guard let connection = movieOutput.connection(with: .video),
+              movieOutput.availableVideoCodecTypes.contains(codecType) else {
+            try? apply(previous.0, previous.1, previous.2)
+            return .unsupported("codec \(codec) is not available for \(width)x\(height)")
+        }
+        movieOutput.setOutputSettings([AVVideoCodecKey: codecType], for: connection)
+        return nil
+    }
+
+    /// Zoom move on a locked device (session queue). A new move cancels an ongoing ramp.
+    /// AVFoundation's ramp rate is in powers of two per second, so
+    /// rate = |log2(target / current)| / duration makes the move take about `duration`.
+    /// Duration 0 (or a non-finite rate) is an instant cut.
+    private static func moveZoom(_ device: AVCaptureDevice, to target: CGFloat, duration: Double) {
+        if device.isRampingVideoZoom { device.cancelVideoZoomRamp() }
+        let current = device.videoZoomFactor
+        let rate = abs(log2(Double(target / current))) / duration
+        if duration > 0, rate.isFinite, rate > 0 {
+            device.ramp(toVideoZoomFactor: target, withRate: Float(rate))
+        } else {
+            device.videoZoomFactor = target
+        }
+    }
+
+    private static func isLockModeSupported(_ name: String, locked: Bool, on device: AVCaptureDevice) -> Bool {
+        switch name {
+        case "focus": return device.isFocusModeSupported(locked ? .locked : .continuousAutoFocus)
+        case "exposure": return device.isExposureModeSupported(locked ? .locked : .continuousAutoExposure)
+        case "white_balance":
+            return device.isWhiteBalanceModeSupported(locked ? .locked : .continuousAutoWhiteBalance)
+        default: return false
+        }
+    }
+
+    /// Sets one lock on a locked device; `true` locks at the current value.
+    private static func setLock(_ name: String, locked: Bool, on device: AVCaptureDevice) {
+        switch name {
+        case "focus": device.focusMode = locked ? .locked : .continuousAutoFocus
+        case "exposure": device.exposureMode = locked ? .locked : .continuousAutoExposure
+        case "white_balance": device.whiteBalanceMode = locked ? .locked : .continuousAutoWhiteBalance
+        default: break
+        }
+    }
+
+    private static func isLocked(_ name: String, on device: AVCaptureDevice) -> Bool {
+        switch name {
+        case "focus": return device.focusMode == .locked
+        case "exposure": return device.exposureMode == .locked
+        case "white_balance": return device.whiteBalanceMode == .locked
+        default: return false
+        }
+    }
+
+    /// User zoom units = device zoom factor ÷ the first switch-over factor (0.5 = ultra-wide,
+    /// 1 = wide), the same reference as the capabilities report.
+    private static func userZoomReference(_ device: AVCaptureDevice) -> CGFloat {
+        max(device.virtualDeviceSwitchOverVideoZoomFactors.first.map { CGFloat($0.doubleValue) } ?? 1, 0.01)
+    }
+
+    private static func round2(_ value: Double) -> Double {
+        (value * 100).rounded() / 100
     }
 
     /// `record.start`: records the exact file name the hub chose, in
@@ -507,31 +679,56 @@ final class CameraController: NSObject, ObservableObject, @unchecked Sendable {
 
     // MARK: Lens & zoom
 
-    /// Ramps to one of `zoomStops`; works mid-recording (no input swap).
+    /// Ramps to one of `zoomStops`; works mid-recording (no input swap). Reported to the
+    /// hub as a local `settings.changed`.
     func rampToZoomStop(_ target: CGFloat) {
         sessionQueue.async {
             guard let device = self.videoDevice else { return }
             do {
                 try device.lockForConfiguration()
-                device.ramp(toVideoZoomFactor: Self.clampZoom(target, for: device), withRate: 8)
+                let clamped = Self.clampZoom(target, for: device)
+                if device.isRampingVideoZoom { device.cancelVideoZoomRamp() }
+                device.ramp(toVideoZoomFactor: clamped, withRate: 8)
                 device.unlockForConfiguration()
+                self.scheduleLocalZoomReport(Double(clamped / Self.userZoomReference(device)))
             } catch {
                 self.report("Lens switch failed: \(error.localizedDescription)")
             }
         }
     }
 
-    /// Sets zoom directly (pinch), clamped to the device's limits.
+    /// Sets zoom directly (pinch), clamped to the device's limits. Reported to the hub as a
+    /// local `settings.changed` once the pinch settles.
     func setZoom(_ factor: CGFloat) {
         sessionQueue.async {
             guard let device = self.videoDevice else { return }
             do {
                 try device.lockForConfiguration()
-                device.videoZoomFactor = Self.clampZoom(factor, for: device)
+                if device.isRampingVideoZoom { device.cancelVideoZoomRamp() }
+                let clamped = Self.clampZoom(factor, for: device)
+                device.videoZoomFactor = clamped
                 device.unlockForConfiguration()
+                self.scheduleLocalZoomReport(Double(clamped / Self.userZoomReference(device)))
             } catch {
                 self.report("Zoom failed: \(error.localizedDescription)")
             }
+        }
+    }
+
+    /// Debounces local zoom changes to the final value (~0.5 s), then sends
+    /// `settings.changed {changes:{zoom}, source:"local"}`. Any queue.
+    private func scheduleLocalZoomReport(_ userZoom: Double) {
+        let zoom = Self.round2(userZoom)
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.localZoomReport?.cancel()
+            let work = DispatchWorkItem { [weak self] in
+                guard let self else { return }
+                self.localZoomReport = nil
+                self.onNodeEvent?(["type": "settings.changed", "changes": ["zoom": zoom], "source": "local"])
+            }
+            self.localZoomReport = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + Self.localZoomDebounce, execute: work)
         }
     }
 
@@ -583,7 +780,7 @@ final class CameraController: NSObject, ObservableObject, @unchecked Sendable {
         if recordingState == .starting {
             recordingState = .recording(since: Date(), clip: (active.filename as NSString).deletingPathExtension)
         }
-        onPartEvent?([
+        onNodeEvent?([
             "type": "part.started",
             "session_id": active.sessionID,
             "segment_index": active.segment,
@@ -702,7 +899,7 @@ extension CameraController: AVCaptureFileOutputRecordingDelegate {
                     // end = first-frame time + recorded duration (the last frame's end).
                     // Without a duration, fall back to the host time of this callback.
                     let end = durationNs.map { start + $0 } ?? finishHostNs
-                    self.onPartEvent?([
+                    self.onNodeEvent?([
                         "type": "part.ended",
                         "session_id": active.sessionID,
                         "segment_index": active.segment,

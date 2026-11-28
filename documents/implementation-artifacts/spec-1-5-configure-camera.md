@@ -2,7 +2,7 @@
 title: 'Story 1.5: The agent changes lens, zoom and locks, even mid-recording'
 type: 'feature'
 created: '2026-11-28'
-status: 'in-progress'
+status: 'done'
 route: 'dispatch'
 review_loop_iteration: 0
 baseline_commit: '485e1de1bca27116b2235847721af018861f9adc'
@@ -89,13 +89,13 @@ context:
 ## Tasks & Acceptance
 
 **Execution:**
-- [ ] `protocol/` -- the camera.configure extension, reply `applied`, the settings.changed schema, the manifest `settings_changes`, and the README.
-- [ ] `hub/spielberg/core/camera_settings.py` + session/registry wiring -- validation, device settings state, settings_changes.
-- [ ] `hub/spielberg/adapters/mcp/server.py` -- the `configure_camera` tool; `get_status`/`list_devices` show current settings.
-- [ ] `hub/tools/fake_node.py`, `hub/tests/` -- unit tests for every matrix row's validation, plus an integration test (lens mid-record → settings_changes, format while recording → INVALID_STATE).
-- [ ] `ios/Sources/Spielberg/{CameraController,HubClient,CameraView}.swift` -- zoom, lens, locks, format via the command; local zoom → settings.changed; lock badges.
-- [ ] `hub/tools/camera_demo.py` -- a CLI: start a shot, then telephoto → wide → zoom 2.5 → lock focus → try 1080p (expect INVALID_STATE) → stop; print the results and settings_changes.
-- [ ] `hub/README.md`, `ios/README.md`.
+- [x] `protocol/` -- the camera.configure extension, reply `applied`, the settings.changed schema, the manifest `settings_changes`, and the README.
+- [x] `hub/spielberg/core/camera_settings.py` + session/registry wiring -- validation, device settings state, settings_changes.
+- [x] `hub/spielberg/adapters/mcp/server.py` -- the `configure_camera` tool; `get_status`/`list_devices` show current settings.
+- [x] `hub/tools/fake_node.py`, `hub/tests/` -- unit tests for every matrix row's validation, plus an integration test (lens mid-record → settings_changes, format while recording → INVALID_STATE).
+- [x] `ios/Sources/Spielberg/{CameraController,HubClient,CameraView}.swift` -- zoom, lens, locks, format via the command; local zoom → settings.changed; lock badges.
+- [x] `hub/tools/camera_demo.py` -- a CLI: start a shot, then telephoto → wide → zoom 2.5 → lock focus → try 1080p (expect INVALID_STATE) → stop; print the results and settings_changes.
+- [x] `hub/README.md`, `ios/README.md`.
 
 **Acceptance Criteria:**
 - Given the iPhone recording via the hub, when `camera_demo.py` runs, then each lens and zoom change applies without stopping the clip (one file), the 1080p request returns INVALID_STATE, and the manifest lists the settings changes.
@@ -109,9 +109,39 @@ context:
   - Format fields all-or-none.
   - Local zoom taps are reported as settings.changed.
 
+- **On-device verification (2026-11-28, session 20261128-110450):**
+  - Telephoto over 3 s → 4, wide → 1, zoom 2.5 instant, focus lock on and off: all applied.
+  - 1080p while recording: INVALID_STATE.
+  - One continuous clip, `lens-demo_iphone17_01.mov`, with all six settings_changes in the manifest.
+- **Review:** pass 1 led to 15 patch groups. 84 hub tests pass and the iOS build is clean.
+
 ## Spec Change Log
 
 ## Review Triage Log
+
+Pass 1 (BH = blind hunter, ECH = edge-case hunter, VG = verification gap):
+
+| Finding | Verdict | Route |
+|---|---|---|
+| Stale settings after an app relaunch (BH, ECH) | medium | Patch |
+| configure holds the session lock across the node command (BH) | medium | Patch |
+| iOS format applied, then zoom/lock fails: error and a changed camera (BH, ECH x2, VG) | medium | Patch (rollback) |
+| Format change may reset zoom; applied echoes fps (BH x2) | medium | Patch (read back) |
+| Node can claim source "hub" (BH) | low | Patch (schema) |
+| Partial-format applied KeyError (ECH) | low | Patch |
+| Timeout then a late apply leaves stale state (ECH) | low | Patch (zoom unknown) |
+| Pre-session local change lands in the session (ECH) | low | Patch |
+| fps tolerance sends the caller value (BH) | low | Patch |
+| zoom_duration_s validated without zoom; confusing lens message (ECH, BH) | low | Patch |
+| Initial format not in settings_changes (ECH claim) | low | Patch |
+| Manifest lacks zoom_duration_s (BH) | low | Patch |
+| demo leaves the session open on failure (BH) | low | Patch |
+| iOS non-finite zoom (ECH) | low | Patch |
+| applied/create_session/orphan tests; age_ms for settings (VG x3, VG other) | medium | Patch (tests) |
+| Unvalidated `applied` into the manifest (BH) | false | ws.py validates inbound reply frames against reply.schema (shared settings defs) |
+| Swift bodies not schema-checked (VG) | low | Deferred (already logged for 1.3) |
+| Local-report generation race (ECH) | low | Rejected (debounce plus cancel covers the practical case) |
+| demo remote-hub use; README wrap (BH) | low | Rejected |
 
 ## Verification
 

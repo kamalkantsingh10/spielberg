@@ -11,6 +11,7 @@ from mcp.server.mcpserver.exceptions import ToolError
 from starlette.applications import Starlette
 
 from ... import __version__
+from ...core.camera_settings import DEFAULT_ZOOM_DURATION_S
 from ...core.errors import HubError
 from ...core.events import EventLog
 from ...core.registry import DeviceRegistry
@@ -42,14 +43,16 @@ def build_mcp(registry: DeviceRegistry, events: EventLog, sessions: SessionServi
             "list_devices shows every phone that has ever connected; poll get_events(since_seq) "
             "with the last seq you saw to follow what happens. A session goes create_session -> "
             "start_recording(name=...) / stop_recording (any number of short named clips) -> add_marker while recording -> "
-            "end_session. Devices are named by label (e.g. iphone17). Multi-device calls return one "
+            "end_session. configure_camera changes lens, zoom (with a speed) and locks on one camera, "
+            "also mid-recording. Devices are named by label (e.g. iphone17). Multi-device calls return one "
             "result per device, [{device, ok} | {device, error}]. Errors are {code, message, device?}."
         ),
     )
 
     @mcp.tool()
     def list_devices() -> dict[str, Any]:
-        """List camera devices that completed the handshake, with their capability reports.
+        """List camera devices that completed the handshake, with their capability reports and
+        current settings (format, zoom, locks as far as the hub knows; null/{} = unknown).
 
         Devices stay listed after they disconnect, with connected=false.
         """
@@ -116,9 +119,42 @@ def build_mcp(registry: DeviceRegistry, events: EventLog, sessions: SessionServi
         return await _run(sessions.end_session())
 
     @mcp.tool()
+    async def configure_camera(
+        device: str,
+        lens: str | None = None,
+        zoom: float | None = None,
+        zoom_duration_s: float = DEFAULT_ZOOM_DURATION_S,
+        focus_lock: bool | None = None,
+        exposure_lock: bool | None = None,
+        white_balance_lock: bool | None = None,
+        width: int | None = None,
+        height: int | None = None,
+        fps: float | None = None,
+        codec: str | None = None,
+    ) -> dict[str, Any]:
+        """Change lens, zoom, locks and/or format on one camera (device = label). Only the fields
+        given change. Lens, zoom and locks work mid-recording without stopping the clip.
+
+        lens: a lens id from list_devices (e.g. ultra_wide, wide, telephoto) = zoom to that lens.
+        zoom: user units (0.5 = ultra-wide, 1 = wide), within the report's zoom min/max. Give
+        lens or zoom, not both. zoom_duration_s: how long the move takes (0 = instant cut, max 30).
+        focus_lock / exposure_lock / white_balance_lock: true locks at the current value, false
+        returns to continuous auto, null leaves it. width, height, fps, codec: all four or none,
+        a format from the report; refused with INVALID_STATE while that camera records.
+        Returns {device, ok, applied} (applied = values in effect, e.g. the clamped zoom).
+        Errors: DEVICE_OFFLINE, UNSUPPORTED (outside the report), INVALID_STATE.
+        """
+        return await _run(sessions.configure_camera(
+            device, lens=lens, zoom=zoom, zoom_duration_s=zoom_duration_s,
+            focus_lock=focus_lock, exposure_lock=exposure_lock, white_balance_lock=white_balance_lock,
+            width=width, height=height, fps=fps, codec=codec,
+        ))
+
+    @mcp.tool()
     def get_status() -> dict[str, Any]:
         """Session state, live set, current segment, manifest write errors, and each device's
-        connection and recording state (from the node's part events)."""
+        connection, recording state (from the node's part events) and current settings
+        (format, zoom, locks)."""
         return sessions.status()
 
     return mcp

@@ -14,7 +14,8 @@
     "state_history",
     "devices",
     "segments",
-    "markers"
+    "markers",
+    "settings_changes"
   ],
   "additionalProperties": false,
   "properties": {
@@ -86,7 +87,7 @@
             ]
           },
           "configured": {
-            "description": "The camera.configure the node accepted at create_session, or null if it was not configured.",
+            "description": "The format the node last accepted (camera.configure at create_session, or a configure_camera format change), or null if it was not configured.",
             "oneOf": [
               {
                 "type": "null"
@@ -271,6 +272,53 @@
           },
           "hub_ns": {
             "$ref": "#/$defs/hub_ns"
+          }
+        }
+      }
+    },
+    "settings_changes": {
+      "type": "array",
+      "description": "Every applied camera settings change, in order: hub-driven (configure_camera, source hub) and on the phone itself (settings.changed, source local). Each is also logged as event settings.changed.",
+      "items": {
+        "type": "object",
+        "required": [
+          "node_id",
+          "label",
+          "hub_ns",
+          "wall",
+          "source",
+          "changes"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "node_id": {
+            "$ref": "#/$defs/node_id"
+          },
+          "label": {
+            "type": "string"
+          },
+          "hub_ns": {
+            "$ref": "#/$defs/hub_ns"
+          },
+          "wall": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Local ISO-8601 time of hub_ns."
+          },
+          "source": {
+            "enum": [
+              "local",
+              "hub"
+            ]
+          },
+          "changes": {
+            "$ref": "https://spielberg.local/protocol/messages/camera.configure.schema.json#/$defs/settings"
+          },
+          "zoom_duration_s": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 30,
+            "description": "Hub entries with a zoom: how long the move was asked to take."
           }
         }
       }

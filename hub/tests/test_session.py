@@ -68,7 +68,10 @@ class FakeLink:
         if msg["type"] in cam.silent:
             raise HubError(DEVICE_OFFLINE, "no answer within 0.1 s")
         answer = None
-        for out in cam.answer({"v": "1.0", "id": "cmd", **msg}):
+        frame = {"v": "1.0", "id": "cmd", **msg}
+        SCHEMAS.validate(frame)  # the hub's commands must pass protocol/
+        for out in cam.answer(frame):
+            SCHEMAS.validate(out)
             if out["type"] in ("reply", "error"):
                 answer = out
             else:

@@ -196,3 +196,62 @@ def test_unmatched_reply_keeps_socket_open(tmp_path: Path):
             await task
 
     run_hub(tmp_path, body)
+
+
+def test_configure_camera_mid_record(tmp_path: Path):
+    """Story 1.5: lens mid-record -> settings_changes, format while recording -> INVALID_STATE,
+    a local zoom on the phone -> settings.changed source local; one clip throughout."""
+
+    async def body(hub: Hub) -> None:
+        node_url = f"ws://127.0.0.1:{hub.config.node_port}/node"
+        camera = FakeCamera("iphone17")
+        ws, task = await join(node_url, "iphone17", camera)
+        async with Client(f"http://127.0.0.1:{hub.config.mcp_port}/mcp") as mcp:
+            await wait_for(lambda s: any(d["connected"] for d in s["devices"]), mcp)
+            created = await ok(mcp, "create_session", folder=str(tmp_path / "videos"))
+            await ok(mcp, "start_recording", name="lens-demo", devices=["iphone17"])
+
+            out = await ok(mcp, "configure_camera", device="iphone17", lens="telephoto", zoom_duration_s=3)
+            assert out == {"device": "iphone17", "ok": True, "applied": {"zoom": 4.0}}
+            assert camera.received[-1]["zoom"] == 4.0 and camera.received[-1]["zoom_duration_s"] == 3
+            assert (await ok(mcp, "configure_camera", device="iphone17", zoom=2.5))["applied"]["zoom"] == 2.5
+            locked = await ok(mcp, "configure_camera", device="iphone17", focus_lock=True)
+            assert locked["applied"] == {"locks": {"focus": True}}
+            sent = len(camera.received)
+            refused = await err(mcp, "configure_camera", device="iphone17", width=1920, height=1080, fps=30,
+                                codec="hevc")
+            assert refused["code"] == "INVALID_STATE" and refused["device"] == "iphone17"
+            assert (await err(mcp, "configure_camera", device="iphone17", zoom=100))["code"] == "UNSUPPORTED"
+            assert (await err(mcp, "configure_camera", device="iphone17", fps=60))["code"] == "UNSUPPORTED"
+            assert len(camera.received) == sent and camera.recording is not None
+
+            await ws.send(json.dumps(camera.local_zoom(1.0)))
+            status = await wait_for(lambda s: s["devices"][0]["settings"]["zoom"] == 1.0, mcp)
+            assert status["devices"][0]["settings"]["locks"] == {"focus": True}
+            listed = await ok(mcp, "list_devices")
+            assert listed["devices"][0]["settings"]["zoom"] == 1.0
+
+            await ok(mcp, "stop_recording", devices=["iphone17"])
+            idle = await ok(mcp, "configure_camera", device="iphone17", width=1920, height=1080, fps=60,
+                            codec="hevc")
+            assert idle["applied"] == {"width": 1920, "height": 1080, "fps": 60, "codec": "hevc"}
+            await ok(mcp, "end_session")
+
+        manifest = json.loads((Path(created["path"]) / "manifest.json").read_text())
+        ProtocolSchemas().validate_manifest(manifest)
+        [seg] = manifest["segments"]
+        assert [p["filename"] for p in seg["parts"]] == ["lens-demo_iphone17_01.mov"]
+        changes = manifest["settings_changes"]
+        assert [(c["source"], c["changes"]) for c in changes] == [
+            ("hub", {"width": 3840, "height": 2160, "fps": 30, "codec": "hevc"}),
+            ("hub", {"zoom": 4.0}), ("hub", {"zoom": 2.5}), ("hub", {"locks": {"focus": True}}),
+            ("local", {"zoom": 1.0}),
+            ("hub", {"width": 1920, "height": 1080, "fps": 60, "codec": "hevc"}),
+        ]
+        assert all(c["wall"] and c["hub_ns"] for c in changes)
+        assert changes[1]["zoom_duration_s"] == 3 and "zoom_duration_s" not in changes[3]
+        assert manifest["devices"][next(iter(manifest["devices"]))]["configured"]["fps"] == 60
+        await ws.close()
+        await task
+
+    run_hub(tmp_path, body)
