@@ -28,6 +28,7 @@ the outside world through the ports.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import copy
 import re
 from collections.abc import Awaitable, Callable, Iterable
@@ -81,6 +82,8 @@ KEYPAD_MARKER_TEXT = "keypad"
 DEFAULT_KEYPAD_ACTIONS = {"key2": "screen", "key3": "marker"}
 PRIORITY_KEYPAD = 0  # the keypad always wins (AD-2): ahead of every waiting agent call
 PRIORITY_AGENT = 1
+# session.status (informational, hub -> node): how long the background send waits for a reply.
+SESSION_STATUS_TIMEOUT_S = 3.0
 
 
 def sanitize_name(raw: str) -> str:
@@ -343,6 +346,9 @@ class SessionService:
         # node_ids with a record.start in flight: their part.started is expected, not stray.
         self._starting: set[str] = set()
         self._tasks: set[asyncio.Future[None]] = set()  # file verifications in flight
+        # The last session.status broadcast (session_id, state, user_hold); see _publish_status.
+        self._last_status: tuple[str | None, str, bool] | None = None
+        self._status_tasks: set[asyncio.Future[None]] = set()
         # Screen pseudo-device (AD-2). `screen_on` is toggled by the keypad only and outlives
         # sessions; the recorder runs only while a session is recording with screen_on set.
         self._screen = screen
@@ -1267,6 +1273,7 @@ class SessionService:
             )
         self._collect_on_reconnect(device)
         self._restart_on_reconnect(device)
+        self._send_status(device.node_id, self._status_body())
 
     def on_node_event(self, device: Device, msg: dict[str, Any]) -> None:
         mtype = msg["type"]
@@ -1489,6 +1496,41 @@ class SessionService:
             self._events.append(ev.MANIFEST_WRITE_FAILED, session_id=s.session_id, error=s.manifest_error)
         else:
             s.manifest_error = None
+        self._publish_status()
+
+    # --- session.status (hub -> node, informational) -------------------------------------------
+
+    def _status_body(self) -> dict[str, Any]:
+        s = self.session
+        return {"type": "session.status", "session_id": s.session_id if s is not None else None,
+                "state": s.state.value if s is not None else State.IDLE.value,
+                "user_hold": s.user_hold if s is not None else False}
+
+    def _publish_status(self) -> None:
+        """Tell every connected node when the latest session's id, state or user_hold changed.
+        Called after every manifest write (every state / user_hold change is followed by one)."""
+        body = self._status_body()
+        key = (body["session_id"], body["state"], body["user_hold"])
+        if key == self._last_status:
+            return
+        self._last_status = key
+        for d in self._registry.connected():
+            self._send_status(d.node_id, body)
+
+    def _send_status(self, node_id: str, body: dict[str, Any]) -> None:
+        """Fire and forget: never blocks a session command; a failure is ignored (the adapter
+        logs it at debug)."""
+        async def send() -> None:
+            with contextlib.suppress(HubError, TimeoutError):
+                await asyncio.wait_for(self._link.command(node_id, dict(body)), SESSION_STATUS_TIMEOUT_S)
+
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:  # no running loop (a synchronous caller): nothing to send on
+            return
+        task = loop.create_task(send())
+        self._status_tasks.add(task)
+        task.add_done_callback(self._status_tasks.discard)
 
 
 class _PriorityLock:

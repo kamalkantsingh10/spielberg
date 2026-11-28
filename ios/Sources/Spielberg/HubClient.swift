@@ -17,6 +17,8 @@ import UIKit
 /// `file.failed`. Those are sent only while linked (the hub re-requests after a reconnect).
 /// A `preview.start` runs the `PreviewPusher` (monitor previews, `PUT /preview/{node_id}`) until
 /// its ttl lapses, a `preview.stop` arrives, or the link drops.
+/// A `session.status` (informational) is published as `sessionStatus` for the status line
+/// (paused / armed / collecting); cleared when the link drops (the hub resends it after the handshake).
 ///
 /// Threading: everything runs on the main queue (browser, resolver and
 /// URLSession delegate callbacks are all delivered there).
@@ -41,6 +43,14 @@ final class HubClient: NSObject, ObservableObject {
     @Published private(set) var label: String = Identity.label
     /// Clip upload status line ("⬆ 2/3 files 45%"), nil when nothing is uploading.
     @Published private(set) var uploadStatus: String?
+
+    /// The hub's latest session as `session.status` reports it; nil until one arrives on this link.
+    struct SessionStatus: Equatable {
+        var sessionID: String?
+        var state: String // idle, armed, recording, paused, ended, collecting, done
+        var userHold: Bool
+    }
+    @Published private(set) var sessionStatus: SessionStatus?
 
     var statusText: String {
         switch status {
@@ -397,6 +407,14 @@ final class HubClient: NSObject, ObservableObject {
              "preview.start", "preview.stop":
             guard reportSent, let id = frame["id"] as? String else { break }
             runCommand(type, id: id, frame: frame, on: task)
+        case "session.status":
+            // Informational: needs no camera, always ok.
+            guard reportSent, let id = frame["id"] as? String else { break }
+            if let state = frame["state"] as? String {
+                sessionStatus = SessionStatus(sessionID: frame["session_id"] as? String, state: state,
+                                              userHold: frame["user_hold"] as? Bool ?? false)
+            }
+            answer(id, nil, on: task)
         case "error":
             let error = frame["error"] as? [String: Any]
             let code = error?["code"] as? String ?? "ERROR"
@@ -652,6 +670,7 @@ final class HubClient: NSObject, ObservableObject {
     private func closeSocket() {
         uploader.setBase(nil) // uploads wait for the link
         preview.stop() // the next hub (or this one after a reconnect) starts a new lease
+        sessionStatus = nil // stale once the link is gone; resent after the next handshake
         pingTimer?.invalidate()
         pingTimer = nil
         awaitingPong = false

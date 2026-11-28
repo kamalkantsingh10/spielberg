@@ -21,8 +21,8 @@ from .events import EventLog
 from .ports import Clock
 
 SUPPORTED_MAJOR = 1
-# 1.1 added preview.start / preview.stop. The hub accepts any 1.x from nodes.
-PROTOCOL_VERSION = f"{SUPPORTED_MAJOR}.1"
+# 1.1 added preview.start / preview.stop, 1.2 session.status. The hub accepts any 1.x from nodes.
+PROTOCOL_VERSION = f"{SUPPORTED_MAJOR}.2"
 
 ENVELOPE_KEYS = frozenset({"v", "type", "id"})
 

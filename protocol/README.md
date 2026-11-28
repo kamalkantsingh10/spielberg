@@ -19,6 +19,7 @@ the same change as every implementation it affects.
 | `messages/snapshot.request.schema.json` | hub -> node: `{request_id, max_width?, quality?}`; reply at once, then `PUT /snapshots/{request_id}` with the JPEG (`http.md`) |
 | `messages/preview.start.schema.json` | hub -> node: `{max_width, fps, ttl_s}`; start or renew the monitor preview: reply at once, then `PUT /preview/{node_id}` a JPEG every 1/fps s until the ttl lapses (`http.md`) |
 | `messages/preview.stop.schema.json` | hub -> node: stop the monitor preview now (ok if none runs) |
+| `messages/session.status.schema.json` | hub -> node, informational: `{session_id\|null, state, user_hold}` of the latest session; sent on every change and after each handshake; reply `{ok}`, failures ignored |
 | `messages/settings.changed.schema.json` | node -> hub: `{changes, source: "local", age_ms?}` when settings change on the phone itself (zoom taps) |
 | `messages/part.started.schema.json` | node -> hub: `{session_id, segment_index, part, filename, start_device_ns?, age_ms?}` |
 | `messages/part.ended.schema.json` | node -> hub: `{session_id, segment_index, part, filename, bytes, end_device_ns?, age_ms?}` |
@@ -50,8 +51,8 @@ Message file names are `<type>.schema.json`.
 - Schemas are strict (`additionalProperties: false`). Hub and nodes ship together, and any new
   field or type needs a matching hub update: bump the minor version for additive changes, the
   major version for breaking ones.
-- Current version: **1.1** (1.1 added `preview.start` / `preview.stop`). The hub stamps its own
-  frames `1.1` and accepts any `1.x` from nodes; the iOS app still sends `1.0`, which is fine
+- Current version: **1.2** (1.1 added `preview.start` / `preview.stop`, 1.2 added
+  `session.status`). The hub stamps its own frames `1.2` and accepts any `1.x` from nodes; the iOS app still sends `1.0`, which is fine
   (a node that doesn't know a newer hub command answers it with an `error` or ignores it).
 - JSON fields are snake_case; types are dotted `noun.verb`; times are int64 `*_hub_ns` /
   `*_device_ns`.
@@ -141,6 +142,21 @@ preview never disturbs the recording. The hub keeps only the latest frame per de
 {"v":"1.0","type":"reply","id":"c8","ok":true}
 {"v":"1.1","type":"preview.stop","id":"c9"}
 {"v":"1.0","type":"reply","id":"c9","ok":true}
+```
+
+### Session status (`session.status`)
+
+So the phone can show what the shoot is doing (a keypad pause only sends `record.stop`, which on
+its own looks like "idle"), the hub tells every connected node the latest session's
+`{session_id, state, user_hold}` whenever any of the three changes, and once to a node right
+after its handshake (`session_id: null`, `state: "idle"` before the first session). It's a
+normal command (the node answers `reply {ok: true}`), but informational: the hub sends it from
+a background task, waits at most 3 s, never holds a session command on it, and ignores
+failures (logged at debug). A node that doesn't know it may answer `error` or ignore it.
+
+```json
+{"v":"1.2","type":"session.status","id":"c10","session_id":"20261128-140322","state":"paused","user_hold":true}
+{"v":"1.0","type":"reply","id":"c10","ok":true}
 ```
 
 `session_id` is the hub's local `YYYYMMDD-HHMMSS`, with `-2`, `-3` ... when that folder already

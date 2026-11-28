@@ -1,0 +1,23 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://spielberg.local/protocol/messages/session.status.schema.json",
+  "title": "session.status (hub -> node)",
+  "description": "Informational: the latest session's id, state and user_hold (keypad pause), so the phone can show it (e.g. PAUSED). Sent to every connected node when any of the three changes, and once right after each handshake. session_id is null (state idle) before the hub's first session. The node replies reply {ok:true}; the hub waits at most a few seconds, never blocks a session command on it, and ignores failures.",
+  "allOf": [{ "$ref": "envelope.schema.json" }],
+  "type": "object",
+  "required": ["v", "type", "id", "session_id", "state", "user_hold"],
+  "additionalProperties": false,
+  "properties": {
+    "v": true,
+    "type": { "const": "session.status" },
+    "id": true,
+    "session_id": {
+      "oneOf": [
+        { "type": "string", "pattern": "^[0-9]{8}-[0-9]{6}(-[0-9]+)?$" },
+        { "type": "null" }
+      ]
+    },
+    "state": { "enum": ["idle", "armed", "recording", "paused", "ended", "collecting", "done"] },
+    "user_hold": { "type": "boolean" }
+  }
+}

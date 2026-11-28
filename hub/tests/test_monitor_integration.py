@@ -236,8 +236,11 @@ def test_refusing_phone_backs_off_with_reason(tmp_path: Path):
         async def poll():
             return (await page.get("/api/monitor")).json()
 
+        def previews(cam):  # session.status (sent after the handshake) is not part of this
+            return [m for m in cam.received if m["type"] != "session.status"]
+
         await poll()
-        await until(lambda: camera.preview_starts == 0 and len(camera.received) == 1)
+        await until(lambda: camera.preview_starts == 0 and len(previews(camera)) == 1)
         await asyncio.sleep(0.2)
         [d] = (await poll())["devices"]
         assert d["previewing"] is False and d["frame"] is None
@@ -246,7 +249,7 @@ def test_refusing_phone_backs_off_with_reason(tmp_path: Path):
         for _ in range(6):
             await poll()
             await asyncio.sleep(0.25)
-        assert [m["type"] for m in camera.received] == ["preview.start"]
+        assert [m["type"] for m in previews(camera)] == ["preview.start"]
         # Its PUTs are refused: no lease.
         assert await asyncio.to_thread(put_preview, f"http://127.0.0.1:{hub.config.node_port}", node_id) == 404
         # A new handshake clears the back-off: asked again at once.
@@ -259,7 +262,7 @@ def test_refusing_phone_backs_off_with_reason(tmp_path: Path):
         await ws2.send(json.dumps(capabilities_report()))
         task2 = asyncio.create_task(serve_commands(ws2, camera2, node_id=node_id))
         await poll()
-        await until(lambda: len(camera2.received) == 1)
+        await until(lambda: len(previews(camera2)) == 1)
         await ws2.close()
         await task2
 

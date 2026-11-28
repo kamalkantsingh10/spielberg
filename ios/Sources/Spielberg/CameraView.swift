@@ -161,7 +161,8 @@ struct CameraView: View {
         }
     }
 
-    /// `● REC <clip> mm:ss` while the hub has this camera recording, otherwise `idle`.
+    /// `● REC <clip> mm:ss` while the hub has this camera recording; otherwise the hub's session
+    /// state from `session.status` (`⏸ PAUSED · <session>`, `● ARMED`, `⬆ collecting`) or `idle`.
     @ViewBuilder
     private var recordingStatus: some View {
         switch camera.recordingState {
@@ -181,17 +182,30 @@ struct CameraView: View {
         case .stopping:
             statusCapsule("■ stopping…")
         case .idle:
-            statusCapsule("idle")
+            switch hub.sessionStatus?.state {
+            case "paused":
+                statusCapsule("⏸ PAUSED · \(hub.sessionStatus?.sessionID ?? "")", color: .black,
+                              background: .orange)
+            case "armed":
+                statusCapsule("● ARMED")
+            case "collecting":
+                statusCapsule("⬆ collecting")
+            default:
+                statusCapsule("idle")
+            }
         }
     }
 
-    private func statusCapsule(_ text: String) -> some View {
+    private func statusCapsule(_ text: String, color: Color = .white,
+                               background: Color = .black.opacity(0.5)) -> some View {
         Text(text)
             .font(.callout.monospacedDigit())
-            .foregroundStyle(.white)
+            .foregroundStyle(color)
+            .lineLimit(1)
+            .minimumScaleFactor(0.6)
             .padding(.horizontal, 10)
             .padding(.vertical, 4)
-            .background(.black.opacity(0.5), in: Capsule())
+            .background(background, in: Capsule())
     }
 
     /// Index of the stop nearest the current zoom (highlighted).

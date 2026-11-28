@@ -211,6 +211,8 @@ class FakeCamera:
         self.preview_starts = 0
         self.preview_stops = 0
         self.preview_statuses: list[int] = []
+        # The latest session.status {session_id, state, user_hold} the hub sent (None before any).
+        self.session_status: dict[str, Any] | None = None
 
     @property
     def previewing(self) -> bool:
@@ -293,6 +295,9 @@ class FakeCamera:
         if mtype == "preview.stop":
             self.preview_stops += 1
             self.preview_until = 0.0
+            return [_frame("reply", ok=True) | {"id": mid}]
+        if mtype == "session.status":
+            self.session_status = {k: msg[k] for k in ("session_id", "state", "user_hold")}
             return [_frame("reply", ok=True) | {"id": mid}]
         return []  # unknown frames are ignored, like the phone
 

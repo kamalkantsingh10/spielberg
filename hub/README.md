@@ -242,6 +242,11 @@ does (AD-2; the keypad always wins over the agent):
   it is left alone, reported as `not_stopped` in `session.paused`, and not restarted. A camera
   offline at the resume goes into `pending_restart` and is restarted when it reconnects while
   the session still records (event `session.restarted`).
+- **The phones see it too:** every connected phone gets `session.status {session_id, state,
+  user_hold}` whenever the latest session's state or `user_hold` changes, and once after its
+  handshake (protocol/README.md). It is fire-and-forget (a background task, 3 s cap, failures
+  logged at debug only), so it never holds up a press. The iPhone shows `⏸ PAUSED · <session_id>`
+  in amber while paused, `● ARMED` when armed, `⬆ collecting` while collecting.
 - **knob double-press:** ends the session from `armed`, `recording` or `paused`, exactly like
   `end_session` (then collecting -> done). Otherwise logged only.
 - **key 2 (`screen`):** toggles `screen_on`. While recording the screen starts / stops at once;
@@ -365,7 +370,7 @@ plugged in and the monitor page open (`http://127.0.0.1:8767`):
 | --- | --- |
 | key 1 | header `recording`; the iPhone tile shows `● REC shoot_iphone17_01.mov` |
 | key 2 | screen tile `screen on`, `● REC screen_01.mp4` |
-| key 1 | header `paused`; both REC badges go off |
+| key 1 | header `paused`; both REC badges go off; the iPhone shows `⏸ PAUSED · <session_id>` |
 | key 1 | header `recording`; `shoot_iphone17_02.mov` and `screen_02.mp4` |
 | key 3 | a `keypad` marker in the header |
 | knob twice (within 0.7 s) | `collecting` with the iPhone uploading, then `done` |

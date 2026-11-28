@@ -43,6 +43,8 @@ MAX_CHUNK = 64 * 1024 * 1024
 _CONTENT_RANGE = re.compile(r"^bytes ([0-9]+)-([0-9]+)/([0-9]+)$")
 _SESSION_ID = re.compile(r"^[0-9]{8}-[0-9]{6}(-[0-9]+)?$")
 COMMITTED_HEADER = "X-Committed-Bytes"
+# Commands whose failure nobody acts on (the core sends them fire-and-forget): logged at debug.
+INFORMATIONAL_COMMANDS = frozenset({"session.status"})
 
 
 @dataclass
@@ -298,6 +300,20 @@ class NodeEndpoint:
     # --- NodeLink port ------------------------------------------------------------------------
 
     async def command(self, node_id: str, msg: dict[str, Any]) -> dict[str, Any]:
+        if msg.get("type") not in INFORMATIONAL_COMMANDS:
+            return await self._command(node_id, msg)
+        try:
+            return await self._command(node_id, msg)
+        except HubError as err:  # informational: the core ignores it, so only a debug line
+            log.debug("informational command failed", extra={"node_id": node_id, "command": msg["type"],
+                                                             "reason": f"{err.code}: {err.message}"})
+            raise
+        except asyncio.CancelledError:  # the core's own short timeout
+            log.debug("informational command not answered in time",
+                      extra={"node_id": node_id, "command": msg["type"]})
+            raise
+
+    async def _command(self, node_id: str, msg: dict[str, Any]) -> dict[str, Any]:
         link = self._links.get(node_id)
         if link is None:
             raise HubError(DEVICE_OFFLINE, "not connected")

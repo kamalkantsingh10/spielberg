@@ -28,8 +28,12 @@ phone under Settings → General → VPN & Device Management.
 - **Recording** is started and stopped by the hub (the agent's
   `start_recording` / `stop_recording`). The status above the zoom row shows
   `● REC <clip> mm:ss` in red while recording (for example
-  `● REC test-shot_iphone17_01 00:07`), `starting…` / `stopping…` in between,
-  and `idle` otherwise.
+  `● REC test-shot_iphone17_01 00:07`), `starting…` / `stopping…` in between.
+  When not recording it shows the hub's session state from `session.status`:
+  `⏸ PAUSED · <session_id>` in amber after a keypad pause, `● ARMED` when a
+  session is armed, `⬆ collecting` while the hub collects clips, and `idle`
+  otherwise (also while the link is down: the state is resent after each
+  handshake).
 - **Zoom stops:** the row of buttons at the bottom has one button per real zoom
   stop the camera reports: the ultra-wide (0.5×), each lens switch-over (1×)
   and, on iOS 18+, each native-resolution sensor crop (for example 2×). Tap one

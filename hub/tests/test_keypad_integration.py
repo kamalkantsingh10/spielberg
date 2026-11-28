@@ -138,6 +138,52 @@ def test_acceptance_press_sequence(tmp_path: Path):
     assert keypad.closed  # the hub released the pad on shutdown
 
 
+async def _until(cond, timeout: float = 5.0) -> None:
+    for _ in range(int(timeout / 0.02)):
+        if cond():
+            return
+        await asyncio.sleep(0.02)
+    raise AssertionError("condition not met")
+
+
+def test_session_status_reaches_the_phones(tmp_path: Path):
+    """A keypad pause tells every connected phone session.status paused + user_hold; a phone
+    that handshakes later is told the current status right away."""
+    keypad = FakeKeypad()
+
+    async def join(node_url: str, camera: FakeCamera):
+        ws = await connect(node_url)
+        await ws.send(json.dumps(hello(str(uuid.uuid4()), camera.label)))
+        assert json.loads(await ws.recv())["type"] == "hello.ack"
+        await ws.send(json.dumps(capabilities_report()))
+        return ws, asyncio.create_task(serve_commands(ws, camera))
+
+    async def body(hub: Hub) -> None:
+        node_url = f"ws://127.0.0.1:{hub.config.node_port}/node"
+        a, b = FakeCamera("cam-a"), FakeCamera("cam-b")
+        ws_a, task_a = await join(node_url, a)
+        await _until(lambda: a.session_status is not None)
+        assert a.session_status == {"session_id": None, "state": "idle", "user_hold": False}
+        async with Client(f"http://127.0.0.1:{hub.config.mcp_port}/mcp") as mcp:
+            await wait_for(lambda s: any(d["connected"] for d in s["devices"]), mcp)
+            assert (await press(hub, mcp, "primary"))["action"] == "start"
+            sid = (await ok(mcp, "get_status"))["session"]["session_id"]
+            await _until(lambda: a.session_status["state"] == "recording")
+            assert (await press(hub, mcp, "primary"))["action"] == "pause"
+            await _until(lambda: a.session_status["state"] == "paused")
+            assert a.session_status == {"session_id": sid, "state": "paused", "user_hold": True}
+
+            ws_b, task_b = await join(node_url, b)
+            await _until(lambda: b.session_status is not None)
+            assert b.session_status == {"session_id": sid, "state": "paused", "user_hold": True}
+            assert [m["type"] for m in b.received] == ["session.status"]  # not recording: no stop
+        for ws, task in ((ws_a, task_a), (ws_b, task_b)):
+            await ws.close()
+            await task
+
+    run_hub(tmp_path, body, keypad=keypad)
+
+
 def test_hub_runs_without_pad_or_screen(tmp_path: Path):
     async def body(hub: Hub) -> None:
         async with Client(f"http://127.0.0.1:{hub.config.mcp_port}/mcp") as mcp:
