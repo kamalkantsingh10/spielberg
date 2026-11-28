@@ -63,6 +63,7 @@ auto_collect = true
 # codec = "h264"        # or "h265"
 # container = "mp4"     # or "mkv"
 # audio = true
+# bitrate_kbps = 12000  # screen video bitrate; ~5 GB per hour at 4K
 """
 
 KEYPAD_BUTTONS = BUTTONS
@@ -96,6 +97,7 @@ class ScreenConfig:
     codec: str = "h264"
     container: str = "mp4"
     audio: bool = True
+    bitrate_kbps: int = 12000  # VA encoder target (VBR); ~5 GB/h at 4K30
 
 
 @dataclass(frozen=True)
@@ -228,7 +230,10 @@ def _screen(data: object, path: Path) -> ScreenConfig:
     audio = data.get("audio", defaults.audio)
     if not isinstance(audio, bool):
         raise ValueError(f"{path}: screen.audio must be true or false")
-    return ScreenConfig(part_max_s=float(part_max_s), codec=codec, container=container, audio=audio)
+    bitrate = data.get("bitrate_kbps", defaults.bitrate_kbps)
+    if isinstance(bitrate, bool) or not isinstance(bitrate, int) or not 1000 <= bitrate <= 100000:
+        raise ValueError(f"{path}: screen.bitrate_kbps must be an integer 1000-100000")
+    return ScreenConfig(part_max_s=float(part_max_s), codec=codec, container=container, audio=audio, bitrate_kbps=bitrate)
 
 
 def _port(value: object, name: str) -> int:

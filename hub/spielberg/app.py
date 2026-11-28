@@ -89,7 +89,7 @@ def _make_screen(config: HubConfig) -> tuple[ScreenRecorder | None, str]:
         from .adapters.screen.recorder import GstScreenRecorder
 
         sc = config.screen
-        return GstScreenRecorder(codec=sc.codec, container=sc.container, audio=sc.audio), ""
+        return GstScreenRecorder(codec=sc.codec, container=sc.container, audio=sc.audio, bitrate_kbps=sc.bitrate_kbps), ""
     except Exception as exc:  # ImportError (no gi in the venv), ValueError (no Gst typelib)
         log.warning("screen recording unavailable", extra={"error": f"{type(exc).__name__}: {exc}"})
         return None, f"{type(exc).__name__}: {exc}"

@@ -113,7 +113,8 @@ class MutterScreenCast:
         self._session = None
 
 
-def build_pipeline_description(node_id: int, codec: str, container: str, audio: bool, fps: int, keyframe_s: float) -> str:
+def build_pipeline_description(node_id: int, codec: str, container: str, audio: bool, fps: int, keyframe_s: float,
+                               bitrate_kbps: int = 12000) -> str:
     enc, parse = ("vah265enc", "h265parse") if codec == "h265" else ("vah264enc", "h264parse")
     # keepalive-time resends the last frame on a static screen (PipeWire only sends damage), and
     # videorate then emits a constant fps; do-timestamp stamps buffers with the pipeline clock.
@@ -122,7 +123,7 @@ def build_pipeline_description(node_id: int, codec: str, container: str, audio: 
         f"! queue max-size-buffers=8 leaky=downstream "
         f"! videorate ! video/x-raw,framerate={fps}/1 "
         f"! vapostproc ! video/x-raw(memory:VAMemory),format=NV12 "
-        f"! {enc} key-int-max={int(fps * keyframe_s)} ! {parse} ! queue ! mux.video"
+        f"! {enc} key-int-max={int(fps * keyframe_s)} rate-control=vbr bitrate={int(bitrate_kbps)} ! {parse} ! queue ! mux.video"
     )
     if not audio:
         return video + " splitmuxsink name=mux"
@@ -139,10 +140,12 @@ def build_pipeline_description(node_id: int, codec: str, container: str, audio: 
 class GstScreenRecorder:
     """Implements core.ports.ScreenRecorder (one recording at a time)."""
 
-    def __init__(self, codec: str = "h264", container: str = "mp4", audio: bool = True, fps: int = 30) -> None:
+    def __init__(self, codec: str = "h264", container: str = "mp4", audio: bool = True, fps: int = 30,
+                 bitrate_kbps: int = 12000) -> None:
         if codec not in ("h264", "h265") or container not in CONTAINER_EXT:
             raise ValueError(f"unsupported codec/container {codec}/{container}")
         self.codec, self.container, self.audio, self.fps = codec, container, audio, fps
+        self.bitrate_kbps = int(bitrate_kbps)
         self._cast: MutterScreenCast | None = None
         self._pipeline: Gst.Pipeline | None = None
         self._book: PartBook | None = None
@@ -200,7 +203,8 @@ class GstScreenRecorder:
         _ensure_glib_loop()
         self._cast = MutterScreenCast()
         node = self._cast.start()
-        desc = build_pipeline_description(node, self.codec, self.container, self.audio, self.fps, keyframe_s=2.0)
+        desc = build_pipeline_description(node, self.codec, self.container, self.audio, self.fps, keyframe_s=2.0,
+                                          bitrate_kbps=self.bitrate_kbps)
         try:
             pipeline = Gst.parse_launch(desc)
         except GLib.Error as e:
