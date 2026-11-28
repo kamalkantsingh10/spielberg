@@ -47,7 +47,9 @@ Give the cameraman agent working hands and eyes on one phone, end to end. The ag
 
 ## UX & Interaction Patterns
 
-- The iOS app has a minimal recording screen: Record button, wide ↔ ultra-wide toggle, pinch-zoom, dimmed UI and screen kept awake. It asks for camera and mic permission once.
+- The iOS app (Story 1.1, built) has preview, a Record button (test control only), hardware-derived zoom-stop buttons and pinch-zoom, and keeps the screen awake. It asks for camera and mic permission once.
+- **Decision (Kamal, 2026-11-28):** Story 1.4 removes the local Record button. Once hub control works, recording is hub-only, and the screen shows preview, hub connection and recording status, and the current zoom.
+- **Device:** the main phone is an **iPhone 17 Pro** (iPhone18,1, iOS 27.2). It has a 4× telephoto, and the app uses `builtInTripleCamera` first. Zoom stops: 0.5×, 1×, 2× (crop), 4× (tele), 8× (crop). The capability report in 1.3 should list these.
 - When local-network permission is denied, the app shows a visible "network permission denied" state, never a silent failure.
 - Collection runs in the foreground only on iOS.
 
