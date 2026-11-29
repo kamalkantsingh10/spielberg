@@ -11,7 +11,7 @@ from pathlib import Path
 
 from spielberg.core.health import HealthThresholds
 from spielberg.core.ports import BUTTONS
-from spielberg.core.session import DEFAULT_KEYPAD_ACTIONS, DEFAULT_STOP_CONFIRM_S
+from spielberg.core.session import DEFAULT_FPS, DEFAULT_KEYPAD_ACTIONS, DEFAULT_STOP_CONFIRM_S
 from spielberg.core.session import KEYPAD_ACTIONS as SESSION_KEYPAD_ACTIONS
 
 DEFAULT_TOML = """\
@@ -47,6 +47,10 @@ auto_collect = true
 # collect.stalled (e.g. the iPhone app went to the background: bring it to the front).
 stall_after_s = 120
 
+# Frame rate create_session asks every camera for (25 suits 50 Hz mains: no light flicker).
+# A camera without it records at its closest rate.
+default_fps = 25
+
 # Optional (defaults shown). The USB keypad and the screen recorder.
 # [keypad]
 # vid = "1189"
@@ -74,6 +78,7 @@ stall_after_s = 120
 # codec = "h264"        # or "h265"
 # container = "mp4"     # or "mkv"
 # audio = true
+# fps = 25              # screen capture frame rate
 # bitrate_kbps = 12000  # screen video bitrate; ~5 GB per hour at 4K
 # [health]                 # warnings before anything is lost (only while a session is open)
 # battery_low_pct = 20     # BATTERY_LOW at or below this, when not charging
@@ -113,7 +118,8 @@ class ScreenConfig:
     codec: str = "h264"
     container: str = "mp4"
     audio: bool = True
-    bitrate_kbps: int = 12000  # VA encoder target (VBR); ~5 GB/h at 4K30
+    fps: int = DEFAULT_FPS
+    bitrate_kbps: int = 12000  # VA encoder target (VBR); ~5 GB/h at 4K
 
 
 @dataclass(frozen=True)
@@ -162,6 +168,7 @@ class HubConfig:
     offline_after_s: float = 15.0
     auto_collect: bool = True
     stall_after_s: float = 120.0
+    default_fps: float = DEFAULT_FPS
     path: Path | None = None
     keypad: KeypadConfig = field(default_factory=KeypadConfig)
     screen: ScreenConfig = field(default_factory=ScreenConfig)
@@ -218,6 +225,7 @@ def load_config(path: Path | None = None) -> HubConfig:
         offline_after_s=offline_after,
         auto_collect=auto_collect,
         stall_after_s=_seconds(data.get("stall_after_s", defaults.stall_after_s), path, "stall_after_s"),
+        default_fps=_fps(data.get("default_fps", defaults.default_fps), path, "default_fps"),
         path=path,
         keypad=_keypad(data.get("keypad", {}), path),
         screen=_screen(data.get("screen", {}), path),
@@ -271,6 +279,14 @@ def _seconds(value: object, path: Path, name: str) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value <= 0:
         raise ValueError(f"{path}: {name} must be a positive number")
     return float(value)
+
+
+def _fps(value: object, path: Path, name: str) -> float:
+    """A frame rate 1-240; a whole number stays an int (25, not 25.0, in camera.configure)."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) \
+            or not 1 <= value <= 240:
+        raise ValueError(f"{path}: {name} must be a number 1-240")
+    return int(value) if float(value).is_integer() else float(value)
 
 def _keypad(data: object, path: Path) -> KeypadConfig:
     if not isinstance(data, dict):
@@ -336,7 +352,11 @@ def _screen(data: object, path: Path) -> ScreenConfig:
     bitrate = data.get("bitrate_kbps", defaults.bitrate_kbps)
     if isinstance(bitrate, bool) or not isinstance(bitrate, int) or not 1000 <= bitrate <= 100000:
         raise ValueError(f"{path}: screen.bitrate_kbps must be an integer 1000-100000")
-    return ScreenConfig(part_max_s=float(part_max_s), codec=codec, container=container, audio=audio, bitrate_kbps=bitrate)
+    fps = data.get("fps", defaults.fps)
+    if isinstance(fps, bool) or not isinstance(fps, int) or not 1 <= fps <= 120:
+        raise ValueError(f"{path}: screen.fps must be an integer 1-120")
+    return ScreenConfig(part_max_s=float(part_max_s), codec=codec, container=container, audio=audio, fps=fps,
+                        bitrate_kbps=bitrate)
 
 
 def _health(data: object, path: Path) -> HealthConfig:

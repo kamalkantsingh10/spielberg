@@ -276,7 +276,7 @@ def test_local_camera_counts_twice_on_the_hub_disk(env):
     connect(NODE2, "webcam")
     asyncio.run(svc.create_session("/videos", planned_duration_s=H2))
     need = svc.status()["hub_disk"]["need_bytes"]
-    per_cam = bytes_per_s(K4, 0.2) * H2 * 1.1  # the fake reports 4K30 for both
+    per_cam = bytes_per_s({**K4, "fps": 25}, 0.2) * H2 * 1.1  # both get the default, 4K25
     assert need == pytest.approx(3 * per_cam, rel=1e-3)
 
 

@@ -140,7 +140,7 @@ def build_pipeline_description(node_id: int, codec: str, container: str, audio: 
 class GstScreenRecorder:
     """Implements core.ports.ScreenRecorder (one recording at a time)."""
 
-    def __init__(self, codec: str = "h264", container: str = "mp4", audio: bool = True, fps: int = 30,
+    def __init__(self, codec: str = "h264", container: str = "mp4", audio: bool = True, fps: int = 25,
                  bitrate_kbps: int = 12000) -> None:
         if codec not in ("h264", "h265") or container not in CONTAINER_EXT:
             raise ValueError(f"unsupported codec/container {codec}/{container}")

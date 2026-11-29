@@ -47,3 +47,25 @@ def test_webcam_controls(tmp_path):
     assert c.cameras[0].controls == ("auto_exposure=1", "gain=85")
     with pytest.raises(ValueError, match="controls"):
         load_config(write(tmp_path, '[[camera]]\nkind = "v4l2"\nlabel = "webcam"\ncontrols = ["gain; rm"]\n'))
+
+
+def test_default_fps(tmp_path):
+    assert load_config(write(tmp_path, "node_port = 8765\n")).default_fps == 25
+    c = load_config(write(tmp_path, "default_fps = 30\n"))
+    assert c.default_fps == 30 and isinstance(c.default_fps, int)
+    assert load_config(write(tmp_path, "default_fps = 29.97\n")).default_fps == 29.97
+    for bad in ('"25"', "0", "-5", "true", "500"):
+        with pytest.raises(ValueError, match="default_fps"):
+            load_config(write(tmp_path, f"default_fps = {bad}\n"))
+
+
+def test_default_template_lists_default_fps(tmp_path):
+    path = tmp_path / "new" / "hub.toml"
+    c = load_config(path)
+    assert "default_fps = 25" in path.read_text() and c.default_fps == 25 and c.screen.fps == 25
+
+
+def test_screen_fps(tmp_path):
+    assert load_config(write(tmp_path, "[screen]\nfps = 30\n")).screen.fps == 30
+    with pytest.raises(ValueError, match="screen.fps"):
+        load_config(write(tmp_path, "[screen]\nfps = 0\n"))

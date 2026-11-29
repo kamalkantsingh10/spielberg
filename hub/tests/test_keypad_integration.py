@@ -146,7 +146,7 @@ def test_acceptance_press_sequence(tmp_path: Path):
         body = [line[10:] for line in timeline[1:]]  # without the HH:MM:SS
         expected = [
             "▶ started             by keypad (start key)",
-            "⚙ iphone17 settings   format 3840x2160 30 fps hevc  by hub",
+            "⚙ iphone17 settings   format 3840x2160 25 fps hevc  by hub",
             "● iphone17 recording  shoot_iphone17_01.mov",
             "▣ screen on           by keypad",
             "▣ screen recording    screen_01.mp4",

@@ -84,8 +84,8 @@ def build_mcp(
         with -2, -3 ... if that folder exists). folder must be absolute (~ is allowed); omitted, it
         is hub.toml's default_session_dir.
 
-        Sends every connected camera the default format (3840x2160, 30 fps, HEVC, or the highest
-        it reports) and writes manifest.json and clips.csv. The session is then 'armed'.
+        Sends every connected camera the default format (3840x2160 at hub.toml's default_fps, 25
+        unless set, HEVC; or its highest format, at default_fps or its closest rate) and writes manifest.json and clips.csv. The session is then 'armed'.
         INVALID_STATE if a session is already active. Session calls queue; they never interleave.
         """
         return await _run(sessions.create_session(folder, planned_duration_s))

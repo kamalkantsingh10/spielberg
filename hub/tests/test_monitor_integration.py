@@ -149,7 +149,7 @@ def test_monitor_matrix(tmp_path: Path):
             [d] = data["devices"]
             assert d["recording"]["file"] == "soldering_iphone17_01.mov" and d["recording"]["name"] == "soldering"
             assert d["recording"]["elapsed_s"] >= 1.0
-            assert d["settings"]["format"] == {"width": 3840, "height": 2160, "fps": 30, "codec": "hevc"}
+            assert d["settings"]["format"] == {"width": 3840, "height": 2160, "fps": 25, "codec": "hevc"}
             assert d["settings"]["zoom"] == 2.5 and d["settings"]["locks"] == {"focus": True}
             s = data["session"]
             assert s["state"] == "recording" and s["elapsed_s"] >= 1.0

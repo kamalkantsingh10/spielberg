@@ -28,6 +28,7 @@ On first start it writes `~/.config/spielberg/hub.toml` with the defaults:
 | `heartbeat_s`, `offline_after_s` | `5`, `15` | Phone link heartbeat (Story 4.2): the hub pings each phone every `heartbeat_s` and drops one that hasn't answered within `offline_after_s` (must be larger), so a phone that fell off Wi-Fi is offline within 15 s instead of hanging "connected". |
 | `snapshot_timeout_s` | `5` | How long `get_snapshot` waits for the phone's JPEG upload before `DEVICE_OFFLINE` "snapshot timed out" |
 | `auto_collect` | `true` | After `end_session`, collect every clip into the session folder by itself (`ended -> collecting -> done`); `false` waits for `collect_files` |
+| `default_fps` | `25` | Frame rate `create_session` asks every camera for (25 suits 50 Hz mains: no light flicker); a camera without it records at its closest rate |
 | `stall_after_s` | `120` | A connected camera with clips still to collect that uploads nothing for this long logs `collect.stalled` once (Story 4.5), e.g. the iPhone app went to the background |
 
 Logs are JSON lines on stdout. Flags: `--config PATH`, `--no-mdns`.
@@ -72,7 +73,7 @@ space where the session folder lives. Each camera that ever connected gets a til
 - **● REC** with the clip and a mm:ss timer while it records (`● REC shoot_iphone17_03 · 00:42`
   on the preview, the file in the clip row), or "idle"; below it `session 12:34 total` while a
   session is armed, recording or paused, so every new clip after a resume is clearly the same shoot;
-- format (`3840×2160 · 30 fps · HEVC`), zoom (`2.5×`) and the AF-L / AE-L / AWB-L lock badges;
+- format (`3840×2160 · 25 fps · HEVC`), zoom (`2.5×`) and the AF-L / AE-L / AWB-L lock badges;
 - upload progress (files and bytes) while its clips are collecting;
 - health: battery % (⚡ while charging), free storage, and `heat serious|critical` only when hot
   (hover for the report's age and the mic route), plus an amber badge per warning in force
@@ -119,7 +120,7 @@ With the fake node (`tools/fake_node.py`) the tile shows its tiny grey 16×9 fra
 | --- | --- |
 | `list_devices()` | Every phone that ever connected, with its capability report and current settings |
 | `get_events(since_seq)` | Events after `since_seq`, in order (the guaranteed delivery path) |
-| `create_session(folder=None, planned_duration_s=14400)` | Makes `<folder>/<session_id>/` (absolute folder, default `default_session_dir`; `session_id` = local `YYYYMMDD-HHMMSS`, `-2`, `-3` if taken), sends every connected camera `camera.configure` (4K/30 HEVC or its best format), writes `manifest.json` + `clips.csv`. State `armed` |
+| `create_session(folder=None, planned_duration_s=14400)` | Makes `<folder>/<session_id>/` (absolute folder, default `default_session_dir`; `session_id` = local `YYYYMMDD-HHMMSS`, `-2`, `-3` if taken), sends every connected camera `camera.configure` (4K HEVC at `default_fps`, 25 by default, or its best format at that rate or the closest one), writes `manifest.json` + `clips.csv`. State `armed` |
 | `start_recording(name, devices=None, duration_s=None)` | Starts a named clip on those labels (`None` = every connected camera; `[]` is refused). A camera already recording gets `INVALID_STATE`. Each camera records `<name>_<label>_<NN>.mov`. With `duration_s` the hub stops them by itself (event `record.auto_stop`, retried with backoff up to every 5 s if the stop fails); a manual stop first cancels that. The first call moves the session to `recording`. `USER_PAUSED` while Kamal has paused from the keypad |
 | `stop_recording(devices=None)` | Stops those cameras. The session stays `recording` with an empty live set, so markers still work. While `paused` it takes those cameras out of the set the keypad resume restarts. With no session recording, `stop_recording([label])` stops a phone that reported an orphan recording (event `node.orphan_recording`) |
 | `add_marker(text)` | `{text, hub_ns}`, only while `recording` or `paused` |
@@ -411,7 +412,7 @@ key3 = "marker"
 
 Records the primary monitor with no dialog through the Mutter ScreenCast D-Bus API
 (`CreateSession` → `RecordMonitor("", cursor embedded)` → `Start` → `PipeWireStreamAdded`), into
-`pipewiresrc` → `videorate` (constant 30 fps; `keepalive-time` repeats frames on a static
+`pipewiresrc` → `videorate` (constant `[screen] fps`, default 25; `keepalive-time` repeats frames on a static
 screen) → `vapostproc` → `vah264enc` (or `vah265enc`) → `splitmuxsink`, with the default
 PulseAudio/PipeWire source (`pulsesrc` → `avenc_aac`, or `opusenc` for mkv) in the same file.
 Files are `<basename>.mp4`, then `<basename>_p2.mp4`, `_p3`, ... split every `part_max_s`
@@ -439,10 +440,10 @@ env -u PYTHONPATH uv run python tools/screen_probe.py --seconds 20 --part-max 8 
 
 It prints each part (index, file, base time, start/end hub ns, gap to the previous part) and
 its `ffprobe` result (resolution, frame rates, frame count, audio track). Expect 3840x2160 h264
-at `30/1`, about 47 Mbit/s at the encoder's default rate control.
+at `25/1`, about 47 Mbit/s at the encoder's default rate control.
 
 `hub.toml`: `[screen] part_max_s = 600`, `codec = "h264"` (or `"h265"`), `container = "mp4"` (or
-`"mkv"`), `audio = true`. There is no MCP tool for the screen (AD-2: keypad only).
+`"mkv"`), `audio = true`, `fps = 25`. There is no MCP tool for the screen (AD-2: keypad only).
 
 If Mutter answers `Session creation inhibited`, something (a locked screen, or another
 screen-sharing session) is blocking screen casts; unlock / stop sharing and try again.
@@ -624,7 +625,7 @@ password = "..."
   source's own timestamps rebased to 0. Start/stop never reopens the camera.
 - **Self-healing.** A source that errors or delivers no frame for 6 s is rebuilt every 3 s until it
   works (webcam unplugged, IP camera rebooted, RTSP stall). A clip recording across the gap
-  continues when frames return. The webcam's 50 Hz anti-flicker, fixed 30 fps, zoom and focus lock
+  continues when frames return. The webcam's 50 Hz anti-flicker, fixed 30 fps capture, zoom and focus lock
   are re-applied on every (re)start.
 - **Crash-safe files.** qtmux keeps the index in 2 h of reserved space at the start of the file
   and rewrites it every second, so a clip is playable even if the hub dies. Cost: about 8 MB of
@@ -632,8 +633,8 @@ password = "..."
 - **Long recordings split into parts (Story 4.4).** Because that index covers 2 h, a camera
   splits its recording every `part_max_s` (per `[[camera]]`, default 3600 s, allowed 60-6900 s)
   at the next keyframe: `shot_webcam_01.mov`, `shot_webcam_01_p2.mov`, `_p3` ... (webcam frames
-  are all keyframes; the IP camera has one every second). The webcam's ~28 fps is filled to a
-  constant 30 fps from its timestamps (`videorate`), so a file is as long as the take. The next
+  are all keyframes; the IP camera has one every second). The webcam captures at 30 (the C920 has no 25 fps mode) and delivers ~28 fps; `videorate`
+  turns that into a constant 25 or 30 fps (as configured) from its timestamps, so a file is as long as the take. The next
   part's pipeline is built a few seconds early, so the switch loses and doubles no frame, and
   each part is a complete file that starts at 0. The camera sends `part.ended` then `part.started` with `reason: "file_cap"`
   (protocol 1.4); the hub keeps it live, keeps its `duration_s` auto-stop, shows the split in

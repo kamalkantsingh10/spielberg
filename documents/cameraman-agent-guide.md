@@ -10,16 +10,16 @@ Cameras are named by **label**. `list_devices` shows each camera's real capabili
 
 | Label | What it is | Best for | Zoom | Notes |
 |---|---|---|---|---|
-| `iphone17` | iPhone 17 Pro | Hero shots, close-ups, faces, hands | Lenses 0.5× (ultra-wide), 1×, 2×, 4× (telephoto), 8×; up to about 64× digital | 4K30 HEVC. **Master audio** (wireless DJI mic). The best image by far. |
-| `iphone11` | iPhone 11 | A second angle: wide, side or overhead | 0.5× and 1× only; past 1× is digital and soft | 4K30 HEVC. |
-| `ipcam` | PoE IP camera (hub-recorded) | Overhead or long-zoom detail | 1× to about 12× optical, **approximate** | 2560×1440 H.265 30 fps. Zoom is slow (about 5 s from wide to full) and has no exact position: treat 1× and 12× as exact, values in between as roughly right. Check with a snapshot. No audio. |
-| `webcam` | Logitech C920 (hub-recorded) | A fixed wide room angle | 1× to 5× digital (soft past about 2×) | 1080p30 H.264, fixed exposure for room light. Focus lock only. No audio. |
+| `iphone17` | iPhone 17 Pro | Hero shots, close-ups, faces, hands | Lenses 0.5× (ultra-wide), 1×, 2×, 4× (telephoto), 8×; up to about 64× digital | 4K25 HEVC. **Master audio** (wireless DJI mic). The best image by far. |
+| `iphone11` | iPhone 11 | A second angle: wide, side or overhead | 0.5× and 1× only; past 1× is digital and soft | 4K25 HEVC. |
+| `ipcam` | PoE IP camera (hub-recorded) | Overhead or long-zoom detail | 1× to about 12× optical, **approximate** | 2560×1440 H.265 25 fps (30 also offered). Zoom is slow (about 5 s from wide to full) and has no exact position: treat 1× and 12× as exact, values in between as roughly right. Check with a snapshot. No audio. |
+| `webcam` | Logitech C920 (hub-recorded) | A fixed wide room angle | 1× to 5× digital (soft past about 2×) | 1080p25 H.264 (30 also offered), fixed exposure for room light. Focus lock only. No audio. |
 | `screen` | Kamal's monitor | Code and screen work | — | **Keypad only.** You can't start or stop it; you see its state in `get_status`. |
 
 Rules of thumb:
 - **Close-ups come from `iphone17`** (2× or 4× for hands and parts, 8× for small detail). **Wide or establishing shots** come from `iphone11` at 0.5× or from `webcam`.
 - **`ipcam`** is for detail from above. Zoom it *before* the shot, not during, then confirm with `get_snapshot`.
-- **Every camera records at 30 fps.** There is no clock sync: the editor lines clips up using hub times.
+- **Every camera records at 25 fps by default** (no flicker under 50 Hz lights; hub.toml `default_fps` changes it). There is no clock sync: the editor lines clips up using hub times.
 
 ## The tools
 

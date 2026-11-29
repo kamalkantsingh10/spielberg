@@ -560,13 +560,15 @@ def _jpeg_frames(count: int):
 
 
 @gst
-def test_webcam_chain_fills_missing_frames_to_real_time(tmp_path):
-    """The C920 delivers ~28 fps: frames that never came are filled (videorate) from the
-    timestamps, so the file is 30 fps and as long as the time the frames span."""
+@pytest.mark.parametrize("fps", [25, 30])
+def test_webcam_chain_fills_missing_frames_to_real_time(tmp_path, fps):
+    """The C920 captures at 30 and delivers ~28 fps: videorate fills the frames that never came
+    (or drops down to 25) from the timestamps, so the file is a constant `fps` and as long as the
+    time the frames span."""
     from spielberg.adapters.local_cams.backends import Gst, webcam_chain
 
-    enc = "vah264enc" if Gst.ElementFactory.find("vah264enc") else "x264enc speed-preset=ultrafast key-int-max=30"
-    c = _Cam(tmp_path, chain=webcam_chain(enc), part_max_s=3600)
+    enc = "vah264enc" if Gst.ElementFactory.find("vah264enc") else f"x264enc speed-preset=ultrafast key-int-max={fps}"
+    c = _Cam(tmp_path, chain=webcam_chain(enc, fps), part_max_s=3600)
     jpeg = _jpeg_frames(1)
     caps = Gst.Caps.from_string("image/jpeg,width=320,height=240,framerate=30/1")
     frame = 1_000_000_000 // 30
@@ -579,7 +581,11 @@ def test_webcam_chain_fills_missing_frames_to_real_time(tmp_path):
     c.stop()
     span = (kept[-1] - kept[0] + 1) / 30
     r = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
-                        "stream=duration,nb_frames", "-of", "json", str(c.first)], capture_output=True, text=True)
+                        "stream=duration,nb_frames,r_frame_rate", "-of", "json", str(c.first)],
+                       capture_output=True, text=True)
     st = json.loads(r.stdout)["streams"][0]
-    assert abs(float(st["duration"]) - span) <= 1 / 30 + 1e-3
-    assert abs(int(st["nb_frames"]) - round(span * 30)) <= 1 and len(kept) < span * 30 - 10
+    assert st["r_frame_rate"] == f"{fps}/1"
+    assert abs(float(st["duration"]) - span) <= 1 / fps + 1e-3
+    assert abs(int(st["nb_frames"]) - round(span * fps)) <= 1
+    if fps == 30:
+        assert len(kept) < span * 30 - 10  # frames were filled in

@@ -90,7 +90,7 @@ def test_configure_idle_updates_state_and_manifest(env):  # noqa: F811
     m = storage.manifests[-1]
     assert m["devices"][NODE]["configured"] == {"width": 1920, "height": 1080, "fps": 60, "codec": "hevc"}
     default, change = m["settings_changes"]
-    assert default["changes"] == {"width": 3840, "height": 2160, "fps": 30, "codec": "hevc"}
+    assert default["changes"] == {"width": 3840, "height": 2160, "fps": 25, "codec": "hevc"}
     assert change["source"] == "hub" and change["changes"]["fps"] == 60 and change["label"] == "iphone17"
     [dev] = svc.status()["devices"]
     assert dev["settings"]["format"] == {"width": 1920, "height": 1080, "fps": 60, "codec": "hevc"}
@@ -215,7 +215,7 @@ def test_create_session_sets_the_default_format(env):  # noqa: F811
     connect()
     run(svc.create_session("/videos"))
     settings = svc.status()["devices"][0]["settings"]
-    assert settings["format"] == {"width": 3840, "height": 2160, "fps": 30, "codec": "hevc"}
+    assert settings["format"] == {"width": 3840, "height": 2160, "fps": 25, "codec": "hevc"}
 
 
 def test_orphan_recording_refuses_a_format(env):  # noqa: F811

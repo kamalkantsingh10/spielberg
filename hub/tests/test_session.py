@@ -160,12 +160,44 @@ def test_armed_to_ended_is_the_cancel_transition():
     assert next_state(State.ARMED, Trigger.END) is State.ENDED
 
 
-def test_default_format_prefers_4k30_hevc_else_highest():
-    assert default_format(capabilities_report()) == {"width": 3840, "height": 2160, "fps": 30, "codec": "hevc"}
+def test_default_format_prefers_4k25_hevc_else_highest():
+    assert default_format(capabilities_report()) == {"width": 3840, "height": 2160, "fps": 25, "codec": "hevc"}
+    assert default_format(capabilities_report(), 30) == {"width": 3840, "height": 2160, "fps": 30, "codec": "hevc"}
     caps = {"formats": [{"width": 1920, "height": 1080, "fps": [24, 60], "codecs": ["h264"]},
                         {"width": 1280, "height": 720, "fps": [30], "codecs": ["hevc"]}]}
-    assert default_format(caps) == {"width": 1920, "height": 1080, "fps": 60, "codec": "h264"}
+    assert default_format(caps) == {"width": 1920, "height": 1080, "fps": 24, "codec": "h264"}  # closest to 25
+    assert default_format(caps, 50) == {"width": 1920, "height": 1080, "fps": 60, "codec": "h264"}
     assert default_format({"formats": []}) is None
+
+
+def test_default_format_uses_the_rate_or_the_closest_one_ties_higher():
+    def caps(*rates):
+        return {"formats": [{"width": 2560, "height": 1440, "fps": list(rates), "codecs": ["hevc"]}]}
+
+    assert default_format(caps(25, 30))["fps"] == 25
+    assert default_format(caps(30))["fps"] == 30
+    assert default_format(caps(20, 30))["fps"] == 30  # a tie: the higher
+    assert default_format(caps(24, 30))["fps"] == 24
+    assert default_format(caps(30, 60), 45)["fps"] == 60
+    # No 4K at the rate: still the highest format, at its closest rate.
+    four_k_30 = {"formats": [{"width": 3840, "height": 2160, "fps": [30], "codecs": ["hevc"]},
+                             {"width": 1920, "height": 1080, "fps": [25, 30], "codecs": ["hevc"]}]}
+    assert default_format(four_k_30) == {"width": 3840, "height": 2160, "fps": 30, "codec": "hevc"}
+
+
+def test_create_session_uses_the_configured_default_fps():
+    clock = FakeClock()
+    events = EventLog(clock)
+    registry = DeviceRegistry(clock, events)
+    link = FakeLink(registry)
+    svc = SessionService(clock, FakeWall(), events, registry, link, FakeStorage(), FakeScheduler(), default_fps=30)
+    conn = registry.open_connection()
+    conn.on_frame(hello(NODE, "iphone17"))
+    conn.on_frame(capabilities_report())
+    link.cameras[NODE] = FakeCamera("iphone17")
+    link.conns[NODE] = conn
+    run(svc.create_session("/videos"))
+    assert link.cameras[NODE].configured == {"width": 3840, "height": 2160, "fps": 30, "codec": "hevc"}
 
 
 def test_happy_path(env):
@@ -175,7 +207,7 @@ def test_happy_path(env):
     assert created["state"] == "armed" and created["session_id"] == "20261128-140323"
     assert created["path"] == "/videos/20261128-140323"
     assert created["configure"] == [{"device": "iphone17", "ok": True}]
-    assert link.cameras[NODE].configured == {"width": 3840, "height": 2160, "fps": 30, "codec": "hevc"}
+    assert link.cameras[NODE].configured == {"width": 3840, "height": 2160, "fps": 25, "codec": "hevc"}
 
     started = run(svc.start_recording(["iphone17"], "shot"))
     assert started["results"] == [{"device": "iphone17", "ok": True, "file": "shot_iphone17_01.mov"}]

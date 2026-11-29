@@ -74,7 +74,7 @@ async def scenario(hub: Hub, folder: Path) -> None:
         assert sorted(r["device"] for r in created["configure"] if r.get("ok")) == ["iphone11", "iphone17", "pixel"]
         path = Path(created["path"])
         assert path == folder / created["session_id"] and (path / "manifest.json").exists()
-        assert cams["iphone17"].configured == {"width": 3840, "height": 2160, "fps": 30, "codec": "hevc"}
+        assert cams["iphone17"].configured == {"width": 3840, "height": 2160, "fps": 25, "codec": "hevc"}
         assert (await err(mcp, "create_session", folder=str(folder)))["code"] == "INVALID_STATE"
         assert (await err(mcp, "add_marker", text="armed"))["code"] == "INVALID_STATE"
 
@@ -262,7 +262,7 @@ def test_configure_camera_mid_record(tmp_path: Path):
         assert [p["filename"] for p in seg["parts"]] == ["lens-demo_iphone17_01.mov"]
         changes = manifest["settings_changes"]
         assert [(c["source"], c["changes"]) for c in changes] == [
-            ("hub", {"width": 3840, "height": 2160, "fps": 30, "codec": "hevc"}),
+            ("hub", {"width": 3840, "height": 2160, "fps": 25, "codec": "hevc"}),
             ("hub", {"zoom": 4.0}), ("hub", {"zoom": 2.5}), ("hub", {"locks": {"focus": True}}),
             ("local", {"zoom": 1.0}),
             ("hub", {"width": 1920, "height": 1080, "fps": 60, "codec": "hevc"}),

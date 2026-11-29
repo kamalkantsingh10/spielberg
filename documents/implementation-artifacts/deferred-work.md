@@ -72,3 +72,6 @@
 - source_spec: `documents/implementation-artifacts/spec-4-5-uploads-resume-and-usb-copies.md`
   summary: A manual "accept this copy" path (tool) for a clip the phone lost or can no longer upload (app expired), verified another way or on Kamal's say-so.
   evidence: Adoption only completes on the phone's own file.complete sha256, so such a clip stays pending forever.
+- source_spec: `documents/implementation-artifacts/spec-4-2-recording-survives-wifi-drop.md`
+  summary: On-phone Wi-Fi check skipped by Kamal (2026-11-29, "leave this test and continue"): Wi-Fi off 60 s mid-recording (4.2). The iPhone health check (4.1) was done the same day: iPhone 11 reported battery 25 % not charging, 12.5 GB free, thermal nominal, route 'iPhone Microphone', signing expiry 2026-12-06 (install + 7 days).
+  evidence: The reconnect paths are verified only with fake nodes. Do it before the first real shoot.

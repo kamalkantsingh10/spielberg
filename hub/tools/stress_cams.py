@@ -6,7 +6,7 @@
 One session; each round, on every device: start_recording -> snapshot -> zoom (a new target every
 round) -> snapshot -> wait 2-4 s -> stop_recording. Then end_session, wait for collection, and check
 every clip: collected, sha256 matches the manifest, decodes (ffprobe), the expected codec and size,
-about 30 fps for its length, and no frame gap over 0.25 s. Prints a pass/fail table and every
+about its declared fps for its length, and no frame gap over 0.25 s. Prints a pass/fail table and every
 failure, and exits non-zero if anything failed.
 """
 from __future__ import annotations
@@ -84,7 +84,7 @@ def check_clip(path: Path, part: dict[str, Any], label: str) -> None:
     record(f"{label} clip sha256", digest == part.get("sha256"), name)
     probe = subprocess.run(
         ["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
-         "stream=codec_name,width,height:packet=pts_time", "-of", "json", str(path)],
+         "stream=codec_name,width,height,r_frame_rate:packet=pts_time", "-of", "json", str(path)],
         capture_output=True, text=True)
     if probe.returncode != 0:
         record(f"{label} clip decodes", False, f"{name}: {probe.stderr[:200]}")
@@ -97,12 +97,14 @@ def check_clip(path: Path, part: dict[str, Any], label: str) -> None:
            f"{name}: {st['codec_name']} {st['width']}x{st['height']}")
     pts = sorted(float(p["pts_time"]) for p in info.get("packets", []) if "pts_time" in p)
     if len(pts) < 10:
-        record(f"{label} clip ~30 fps, no gaps", False, f"{name}: only {len(pts)} frames")
+        record(f"{label} clip at its fps, no gaps", False, f"{name}: only {len(pts)} frames")
         return
     span = pts[-1] - pts[0]
     fps = (len(pts) - 1) / span if span > 0 else 0
     gap = max(b - a for a, b in zip(pts, pts[1:]))
-    record(f"{label} clip ~30 fps, no gaps", 27 <= fps <= 33 and gap <= 0.25,
+    num, _, den = st.get("r_frame_rate", "25/1").partition("/")
+    want = float(num) / float(den or 1)  # the clip's declared rate (hub.toml default_fps)
+    record(f"{label} clip at its fps, no gaps", abs(fps - want) <= want * 0.1 and gap <= 0.25,
            f"{name}: {fps:.1f} fps over {span:.1f} s, max gap {gap:.2f} s")
 
 

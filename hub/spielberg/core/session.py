@@ -81,7 +81,9 @@ from .timeline import format_timeline
 
 MANIFEST_VERSION = "1.0"
 DEFAULT_PLANNED_DURATION_S = 4 * 3600
-TARGET_FORMAT = {"width": 3840, "height": 2160, "fps": 30, "codec": "hevc"}
+# 25 fps: mains here is 50 Hz, so lights don't flicker (hub.toml default_fps overrides it).
+DEFAULT_FPS = 25
+TARGET_SIZE = (3840, 2160)
 # A failed auto-stop is retried after this delay, doubling up to AUTO_STOP_RETRY_MAX_S.
 AUTO_STOP_RETRY_S = 0.25
 AUTO_STOP_RETRY_MAX_S = 5.0
@@ -137,19 +139,20 @@ def sanitize_name(raw: str) -> str:
     return name
 
 
-def default_format(capabilities: dict[str, Any]) -> dict[str, Any] | None:
-    """AD-9 default: 3840x2160 at 30 fps HEVC, or else the highest format in the report
-    (30 fps if it has it, otherwise its highest rate; HEVC if offered, otherwise its first codec)."""
+def default_format(capabilities: dict[str, Any], fps: float = DEFAULT_FPS) -> dict[str, Any] | None:
+    """AD-9 default: 3840x2160 at `fps` HEVC, or else the highest format in the report at `fps`
+    if it has it, otherwise its rate closest to `fps` (ties: the higher); HEVC if offered,
+    otherwise its first codec."""
     formats = capabilities.get("formats") or []
     if not formats:
         return None
     for f in formats:
-        if (f["width"], f["height"]) == (3840, 2160) and 30 in f["fps"] and "hevc" in f["codecs"]:
-            return dict(TARGET_FORMAT)
+        if (f["width"], f["height"]) == TARGET_SIZE and fps in f["fps"] and "hevc" in f["codecs"]:
+            return {"width": TARGET_SIZE[0], "height": TARGET_SIZE[1], "fps": fps, "codec": "hevc"}
     best = max(formats, key=lambda f: (f["width"] * f["height"], f["width"]))
-    fps = 30 if 30 in best["fps"] else max(best["fps"])
+    chosen = fps if fps in best["fps"] else max(best["fps"], key=lambda r: (-abs(r - fps), r))
     codec = "hevc" if "hevc" in best["codecs"] else best["codecs"][0]
-    return {"width": best["width"], "height": best["height"], "fps": fps, "codec": codec}
+    return {"width": best["width"], "height": best["height"], "fps": chosen, "codec": codec}
 
 
 @dataclass
@@ -396,6 +399,7 @@ class SessionService:
         local_cameras: Iterable[str] = (),
         boot_id: str | None = None,
         stall_after_s: float = 120.0,
+        default_fps: float = DEFAULT_FPS,
     ) -> None:
         self._clock = clock
         self._wall = wall
@@ -408,6 +412,7 @@ class SessionService:
         self._boot_id = boot_id
         self._default_folder = default_folder
         self._auto_collect = auto_collect
+        self._default_fps = default_fps  # the frame rate create_session asks every camera for
         # Every session of this hub process, by session_id; `session` is the latest.
         self.sessions: dict[str, Session] = {}
         self.session: Session | None = None
@@ -524,7 +529,7 @@ class SessionService:
         self._save(s)
 
         async def configure(device: Device) -> dict[str, Any]:
-            fmt = default_format(device.capabilities)
+            fmt = default_format(device.capabilities, self._default_fps)
             if fmt is None:
                 return self._result(device, "camera.configure", HubError(UNSUPPORTED, "no formats reported"))
             result = await self._command(device, "camera.configure", fmt)
@@ -1722,7 +1727,7 @@ class SessionService:
             if d is None:
                 continue
             sd = s.devices.get(nid) if s is not None else None
-            fmt = d.settings.format or (sd.configured if sd is not None else None) or default_format(d.capabilities)
+            fmt = d.settings.format or (sd.configured if sd is not None else None) or default_format(d.capabilities, self._default_fps)
             values = dict(d.health) if d.connected else {}
             out.append(CameraHealth(d.label, values, fmt, d.label in self._local_cameras, sd is not None))
         return out
