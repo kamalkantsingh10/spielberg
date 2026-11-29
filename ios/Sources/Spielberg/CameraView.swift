@@ -33,7 +33,7 @@ struct CameraView: View {
             if ready { hub.start(camera: camera) }
         }
         .alert("Device label", isPresented: $editingLabel) {
-            TextField("iphone17", text: $labelDraft)
+            TextField(Identity.defaultLabel, text: $labelDraft)
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
             Button("Save") { labelError = hub.setLabel(labelDraft) }

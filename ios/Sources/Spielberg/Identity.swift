@@ -5,7 +5,17 @@ import Security
 /// user-set `label`, both kept in the Keychain so they survive reinstall and the
 /// weekly re-sign.
 enum Identity {
-    static let defaultLabel = "iphone17"
+    /// First-launch label, from the model so two phones never share one by
+    /// default (clip files are named after it). Unknown models get `iphone`.
+    static var defaultLabel: String { defaultLabel(forModel: Capabilities.machineModel()) }
+
+    static func defaultLabel(forModel model: String) -> String {
+        let known: [String: String] = [
+            "iPhone12,1": "iphone11", "iPhone12,3": "iphone11pro", "iPhone12,5": "iphone11promax",
+            "iPhone18,1": "iphone17pro",
+        ]
+        return known[model] ?? "iphone"
+    }
     /// Same pattern as `protocol/messages/hello.schema.json`.
     static let labelPattern = "^[a-z0-9][a-z0-9_-]{0,31}$"
 

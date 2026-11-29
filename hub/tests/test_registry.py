@@ -125,3 +125,21 @@ def test_capabilities_keep_every_report_field(reg):
     stored = reg.list()[0].capabilities
     assert stored["future_field"] == {"x": 1}
     assert not {"v", "type", "id"} & stored.keys()
+
+
+def test_two_connected_nodes_with_one_label_emit_conflict(reg):
+    handshake(reg, label="iphone17")
+    other = "0b5e2c1d-7a3f-4e8b-9c6d-1f2a3b4c5d6e"
+    conn = reg.open_connection("10.0.0.3:5000")
+    conn.on_frame(hello(other, "iphone17"))
+    conn.on_frame(capabilities_report())
+    [conflict] = [e for e in reg._events.since(0) if e.type == "node.label_conflict"]
+    assert conflict.data["node_id"] == other and conflict.data["other_node_ids"] == [NODE]
+
+
+def test_distinct_labels_no_conflict(reg):
+    handshake(reg, label="iphone17pro")
+    conn = reg.open_connection("10.0.0.3:5000")
+    conn.on_frame(hello("0b5e2c1d-7a3f-4e8b-9c6d-1f2a3b4c5d6e", "iphone11"))
+    conn.on_frame(capabilities_report())
+    assert "node.label_conflict" not in types(reg)

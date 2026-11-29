@@ -14,6 +14,7 @@ NODE_DISCONNECTED = "node.disconnected"
 CAPABILITIES_RECEIVED = "capabilities.received"
 NODE_REPLY_UNMATCHED = "node.reply_unmatched"
 NODE_ORPHAN_RECORDING = "node.orphan_recording"
+NODE_LABEL_CONFLICT = "node.label_conflict"  # two connected nodes share a label (clip names would collide)
 
 SESSION_CREATED = "session.created"
 SESSION_STATE = "session.state"

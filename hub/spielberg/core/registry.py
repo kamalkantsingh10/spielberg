@@ -171,6 +171,10 @@ class DeviceRegistry:
         self._events.append(
             ev.CAPABILITIES_RECEIVED, node_id=node_id, label=device.label, capabilities=copy.deepcopy(capabilities)
         )
+        # Clip files are named after the label, so two live phones sharing one would collide.
+        clashing = [d.node_id for d in self._devices.values() if d.connected and d.node_id != node_id and d.label == device.label]
+        if clashing:
+            self._events.append(ev.NODE_LABEL_CONFLICT, node_id=node_id, label=device.label, other_node_ids=clashing)
         if self._node_ready_sink is not None:
             self._node_ready_sink(device)
         for sink in self._node_ready_extra:

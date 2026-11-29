@@ -161,8 +161,10 @@ uv run python tools/list_devices.py       # terminal 2: devices + latest events 
 
 The `node_id` (a UUIDv4) is created on first launch and, like the label, kept in
 the Keychain, so it survives `xtool dev` reinstalls and re-signs. The label
-(default `iphone17`) is the name the hub knows this phone by (it goes into
-clip file names, e.g. `test-shot_iphone17_01.mov`). Tap the pencil button next to the hub state to
+(default from the model on first launch: `iphone11`, `iphone17pro`, …, else
+`iphone`) is the name the hub knows this phone by (it goes into clip file
+names, e.g. `test-shot_iphone17_01.mov`), so every phone needs its own. The
+hub emits `node.label_conflict` if two connected phones share one. Tap the pencil button next to the hub state to
 change it. Input is trimmed and lower-cased, then must match
 `^[a-z0-9][a-z0-9_-]{0,31}$` (letters, digits, `_` and `-`, up to 32
 characters), otherwise it is rejected with a message. A new label reconnects to the hub right away.
