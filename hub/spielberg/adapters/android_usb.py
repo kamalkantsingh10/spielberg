@@ -4,7 +4,7 @@ A phone with no working Wi-Fi (the Realme 2) talks to the hub over its USB cable
 to ws://127.0.0.1:<node_port>/node on the phone, and `adb reverse tcp:<port> tcp:<port>` carries
 that to the hub. A replug or a USB mode change drops the reverse, so this loop re-creates it every
 few seconds for each authorised device that lacks it. When the hub starts, or a phone appears or
-loses its reverse, it also wakes the phone and (re)starts the Spielberg app there, so a phone left
+loses its reverse, or the app is no longer running, it also wakes the phone and (re)starts the Spielberg app there, so a phone left
 plugged in at its spot comes up with the hub (the app lets the screen sleep again when no hub is
 around).
 Nothing here touches the session core: the phone then joins like any other node.
@@ -18,7 +18,8 @@ from pathlib import Path
 
 log = logging.getLogger("spielberg.android_usb")
 
-APP_ACTIVITY = "com.backyardbotics.spielberg/.MainActivity"
+APP_PACKAGE = "com.backyardbotics.spielberg"
+APP_ACTIVITY = f"{APP_PACKAGE}/.MainActivity"
 POLL_S = 3.0
 
 
@@ -76,7 +77,11 @@ async def run(port: int, adb: str | None = None) -> None:
             _, rev = await _adb(adb, "-s", serial, "reverse", "--list")
             has_reverse = f"tcp:{port} tcp:{port}" in rev
             if has_reverse and serial in linked:
-                continue
+                # Linked: just make sure the app is still running (it may have crashed or been closed).
+                code, pid = await _adb(adb, "-s", serial, "shell", "pidof", APP_PACKAGE)
+                if code == 0 and pid.strip():
+                    continue
+                log.info("spielberg app not running on the phone; restarting it", extra={"serial": serial})
             if not has_reverse:
                 code, msg = await _adb(adb, "-s", serial, "reverse", f"tcp:{port}", f"tcp:{port}")
                 if code != 0:
