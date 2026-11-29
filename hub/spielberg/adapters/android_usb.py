@@ -3,7 +3,10 @@
 A phone with no working Wi-Fi (the Realme 2) talks to the hub over its USB cable: the app connects
 to ws://127.0.0.1:<node_port>/node on the phone, and `adb reverse tcp:<port> tcp:<port>` carries
 that to the hub. A replug or a USB mode change drops the reverse, so this loop re-creates it every
-few seconds for each authorised device that lacks it, and (re)starts the Spielberg app there.
+few seconds for each authorised device that lacks it. When the hub starts, or a phone appears or
+loses its reverse, it also wakes the phone and (re)starts the Spielberg app there, so a phone left
+plugged in at its spot comes up with the hub (the app lets the screen sleep again when no hub is
+around).
 Nothing here touches the session core: the phone then joins like any other node.
 """
 from __future__ import annotations
@@ -71,13 +74,15 @@ async def run(port: int, adb: str | None = None) -> None:
         linked &= set(serials)
         for serial in serials:
             _, rev = await _adb(adb, "-s", serial, "reverse", "--list")
-            if f"tcp:{port} tcp:{port}" in rev:
-                linked.add(serial)
+            has_reverse = f"tcp:{port} tcp:{port}" in rev
+            if has_reverse and serial in linked:
                 continue
-            code, msg = await _adb(adb, "-s", serial, "reverse", f"tcp:{port}", f"tcp:{port}")
-            if code != 0:
-                log.warning("adb reverse failed", extra={"serial": serial, "error": msg.strip()})
-                continue
+            if not has_reverse:
+                code, msg = await _adb(adb, "-s", serial, "reverse", f"tcp:{port}", f"tcp:{port}")
+                if code != 0:
+                    log.warning("adb reverse failed", extra={"serial": serial, "error": msg.strip()})
+                    continue
+            # First sight since the hub started, a replug, or a lost reverse:
             # Wake the screen and bring the app to the front; harmless if it already runs.
             await _adb(adb, "-s", serial, "shell", "input", "keyevent", "KEYCODE_WAKEUP")
             await _adb(adb, "-s", serial, "shell", "am", "start", "-n", APP_ACTIVITY)

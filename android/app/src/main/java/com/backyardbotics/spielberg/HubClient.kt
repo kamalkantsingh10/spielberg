@@ -51,6 +51,9 @@ class HubClient(private val ctx: Context, private val camera: CameraController, 
     private var ws: WebSocket? = null
     private var hubHost: String? = null
     private var handshaken = false
+    val online get() = handshaken
+    /** elapsedRealtime of the last moment the hub link was up (0 = never). */
+    var lastOnlineMs = 0L; private set
     private var nsdHost: String? = null
     private val nodeId = Identity.nodeId(ctx)
     var label = Identity.label(ctx); private set
@@ -125,6 +128,7 @@ class HubClient(private val ctx: Context, private val camera: CameraController, 
     }
 
     private fun dropped(why: String) {
+        if (handshaken) lastOnlineMs = SystemClock.elapsedRealtime()
         ws = null
         handshaken = false
         if (hubHost == "127.0.0.1") hubHost = null // try mDNS too next time
@@ -154,6 +158,7 @@ class HubClient(private val ctx: Context, private val camera: CameraController, 
     // --- frames ------------------------------------------------------------------------------
 
     private suspend fun onFrame(m: JSONObject) {
+        lastOnlineMs = SystemClock.elapsedRealtime()
         Log.d(TAG, "← $m")
         val id = m.optString("id")
         when (m.getString("type")) {

@@ -28,6 +28,10 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // A phone left plugged in at its spot: the hub wakes it and starts this activity; show it
+        // over the lock screen. The screen stays on while a hub is around (see idleWatch).
+        setShowWhenLocked(true)
+        setTurnScreenOn(true)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         intent.getStringExtra("label")?.let { Identity.setLabel(this, it) }
 
@@ -60,8 +64,26 @@ class MainActivity : ComponentActivity() {
             camera.start()
             hub = HubClient(this@MainActivity, camera) { text -> show(text) }.also { it.start() }
             show("looking for the hub…")
+            idleWatch(camera)
         }
     }
+
+    /** Keep the screen on while the hub is around or a clip records; after IDLE_MS without a hub
+     *  let it time out normally (the hub wakes the phone again when it comes back). */
+    private suspend fun idleWatch(camera: CameraController) {
+        while (true) {
+            val h = hub
+            val since = android.os.SystemClock.elapsedRealtime() - (h?.lastOnlineMs ?: 0L)
+            val keepOn = camera.isRecording || h?.online == true || (h != null && h.lastOnlineMs > 0 && since < IDLE_MS) ||
+                (h != null && h.lastOnlineMs == 0L && android.os.SystemClock.elapsedRealtime() - startedAt < IDLE_MS)
+            if (keepOn) window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            else window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            kotlinx.coroutines.delay(10_000)
+        }
+    }
+
+    private val startedAt = android.os.SystemClock.elapsedRealtime()
+    private companion object { const val IDLE_MS = 2 * 60 * 1000L }
 
     override fun onDestroy() {
         camera?.release()
