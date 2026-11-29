@@ -35,6 +35,11 @@ COMMAND_RESULT = "command.result"
 PART_STARTED = "part.started"
 PART_ENDED = "part.ended"
 PART_UNMATCHED = "part.unmatched"
+# A part.ended {reason: file_cap|reconfigure} whose next part.started didn't come within
+# SPLIT_GRACE_S: {session_id, node_id, label, filename, reason, waited_s}; the camera left the live set.
+PART_SPLIT_STALLED = "part.split_stalled"
+# part.* reasons that mean a node split its recording: the next part (part + 1) follows (Story 4.4).
+SPLIT_REASONS = frozenset({"file_cap", "reconfigure"})
 MARKER_ADDED = "marker.added"
 SETTINGS_CHANGED = "settings.changed"
 RECORD_AUTO_STOP = "record.auto_stop"

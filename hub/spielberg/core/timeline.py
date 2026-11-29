@@ -66,6 +66,8 @@ class _Builder:
     lines: list[str] = field(default_factory=list)
     starts: dict[tuple[str, str], int] = field(default_factory=dict)  # (node_id, file) -> start hub_ns
     clips: set[tuple[str, str]] = field(default_factory=set)  # camera parts (to collect)
+    # node_id -> (start hub_ns, first file, parts) of the take it records now (splits carry on).
+    takes: dict[str, tuple[int, str, int]] = field(default_factory=dict)
     collected: set[tuple[str, str]] = field(default_factory=set)
     # Stop lines since the last state change: folded into a pause / end line.
     recent_stops: list[tuple[int, int, str]] = field(default_factory=list)  # (line, hub_ns, detail)
@@ -196,15 +198,33 @@ def format_timeline(session_id: str, path: str, created_wall: datetime, created_
             start = d.get("start_hub_ns", e.hub_ns)
             b.starts[key] = start
             b.clips.add(key)
-            b.add(start, "●", f"{d['label']} recording", d["filename"])
+            take = b.takes.get(d["node_id"])
+            if d.get("reason") in ev.SPLIT_REASONS and take is not None:
+                # A node split (Story 4.4): the same recording goes on in its next part; its stop
+                # line spans the whole take from the first part.
+                b.starts[key] = take[0]
+                b.takes[d["node_id"]] = (take[0], take[1], take[2] + 1)
+                b.add(start, "↪", f"{d['label']} next part", f"{d['filename']} ({d['reason']})")
+            else:
+                b.takes[d["node_id"]] = (start, d["filename"], 1)
+                b.add(start, "●", f"{d['label']} recording", d["filename"])
+        elif t == ev.PART_ENDED and d.get("reason") in ev.SPLIT_REASONS:
+            b.clips.add((d["node_id"], d["filename"]))  # its next part's line says it
+        elif t == ev.PART_SPLIT_STALLED:
+            b.add(e.hub_ns, "⚠", f"{d.get('label')} split did not continue",
+                  f"no part after {d.get('filename')} within {d.get('waited_s', 0):g} s")
         elif t == ev.PART_ENDED:
             key = (d["node_id"], d["filename"])
             b.clips.add(key)
             end = d.get("end_hub_ns", e.hub_ns)
             start = b.starts.get(key)
             dur = f", {duration_text((end - start) / 1e9)}" if start is not None else ""
-            b.add(end, "○", f"{d['label']} stopped", f"{d['filename']}{dur}",
-                  stop=f"{d['label']} stopped: {d['filename']}{dur}")
+            take = b.takes.pop(d["node_id"], None)
+            file = d["filename"]
+            if take is not None and take[2] > 1:
+                file = f"{take[1]} ({take[2]} parts)"
+            b.add(end, "○", f"{d['label']} stopped", f"{file}{dur}",
+                  stop=f"{d['label']} stopped: {file}{dur}")
         elif t == ev.SCREEN_ON:
             b.add(e.hub_ns, "▣", "screen on", "by keypad")
         elif t == ev.SCREEN_OFF:

@@ -134,6 +134,12 @@ class LocalCameraConfig:
     password: str = ""
     bitrate_kbps: int = 12000  # v4l2: H.264 encoder target
     controls: tuple[str, ...] = ()  # v4l2: extra "name=value" controls applied on every start
+    # A clip splits into its next part (_p2, _p3 ...) every part_max_s at a keyframe: the clip
+    # file's crash-safe index covers 2 h (PART_MAX_S_RANGE keeps a margin below that).
+    part_max_s: float = 3600.0
+
+
+PART_MAX_S_RANGE = (60.0, 6900.0)
 
 
 @dataclass(frozen=True)
@@ -243,7 +249,13 @@ def _cameras(data: object, path: Path) -> tuple[LocalCameraConfig, ...]:
             isinstance(x, str) and re.fullmatch(r"[a-z0-9_]+=-?\d+", x) for x in controls
         ):
             raise ValueError(f'{where}: controls must be a list like ["gain=85", "brightness=136"]')
-        out.append(LocalCameraConfig(kind=kind, label=label, bitrate_kbps=bitrate, controls=tuple(controls), **strings))
+        part_max_s = c.get("part_max_s", LocalCameraConfig.part_max_s)
+        lo, hi = PART_MAX_S_RANGE
+        if isinstance(part_max_s, bool) or not isinstance(part_max_s, (int, float)) or not math.isfinite(part_max_s) \
+                or not lo <= part_max_s <= hi:
+            raise ValueError(f"{where}: part_max_s must be {lo:g}-{hi:g} seconds (the clip index reserves 2 h)")
+        out.append(LocalCameraConfig(kind=kind, label=label, bitrate_kbps=bitrate, controls=tuple(controls),
+                                     part_max_s=float(part_max_s), **strings))
     if len({c.label for c in out}) != len(out):
         raise ValueError(f"{path}: camera labels must be unique")
     return tuple(out)

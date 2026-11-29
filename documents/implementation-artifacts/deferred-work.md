@@ -63,3 +63,9 @@
 - source_spec: `documents/implementation-artifacts/spec-4-3-hub-recovers-from-restart.md`
   summary: Flag (health/warning) a phone that keeps recording an ended or rebooted session, and handle a camera that reconnects recording a different session.
   evidence: Only node.orphan_recording is logged; collection can't reach done until someone stops it.
+- source_spec: `documents/implementation-artifacts/spec-4-4-long-recordings-split-into-parts.md`
+  summary: If a local camera's next part keeps failing to start, force a split or warn the agent before the current part passes the 2 h reserved qtmux index.
+  evidence: The backend retries every 10 s of clip time and only logs on the hub; crash-safety would be lost silently past 2 h.
+- source_spec: `documents/implementation-artifacts/spec-4-4-long-recordings-split-into-parts.md`
+  summary: Test that [[camera]] part_max_s from hub.toml reaches the camera backend.
+  evidence: Only config parsing is tested; app.py's assignment is not.

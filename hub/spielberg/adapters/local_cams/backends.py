@@ -37,8 +37,13 @@ FINALIZE_S = 10.0
 FRAME_NS = 1_000_000_000 // 30
 # qtmux "robust muxing": the moov lives in reserved space at the start and is rewritten every
 # second, so an interrupted clip is still a valid file. Reserved for 2 h (about 8 MB of padding
-# per clip at 30 fps); longer clips are not expected (shots are short).
+# per clip at 30 fps); a longer recording splits into parts every part_max_s (at most 6900 s).
 QTMUX = "qtmux reserved-max-duration=7200000000000 reserved-moov-update-period=1000000000"
+DEFAULT_PART_MAX_S = 3600.0
+# The next part's pipeline is built this long before the split is due (off the streaming thread),
+# so the switch itself is just a pointer swap at a keyframe and no frame waits for it.
+PREPARE_S = 5.0
+PREPARE_RETRY_S = 10.0  # of clip time, after a next part's pipeline failed to start
 
 
 class NodeError(Exception):
@@ -166,6 +171,7 @@ class ClipWriter:
         self.frames = 0
         self._base: int | None = None  # source pts of the clip's first frame
         self._last = -1  # last output pts (ns)
+        self._last_dur = 0
         self._caps_set = False
         self._lock = threading.Lock()
         self._ended = False
@@ -199,8 +205,25 @@ class ClipWriter:
             buf.pts = buf.dts = out
             buf.duration = duration
             self._last = out
+            self._last_dur = duration
             self.src.emit("push-buffer", buf)
             self.frames += 1
+
+    @property
+    def duration_ns(self) -> int:
+        """Clip time recorded so far (end of its last frame)."""
+        return self._last + self._last_dur if self._last >= 0 else 0
+
+    @property
+    def last_frame_ns(self) -> int:
+        return self._last_dur
+
+    def discard(self) -> None:
+        """A prepared part that was never used: tear it down and remove its (empty) file."""
+        with self._lock:
+            self._ended = True
+        self.pipeline.set_state(Gst.State.NULL)
+        self.path.unlink(missing_ok=True)
 
     def finish(self) -> bool:
         """End the clip and wait for the file to be finalised (blocking). True if it was clean."""
@@ -227,6 +250,18 @@ class Backend:
         self._clip: ClipWriter | None = None
         self._clip_lock = threading.Lock()
         self._waiting_key = False
+        # Splits (Story 4.4): every part_max_s of clip time the recording goes on in the next
+        # part, <stem>_p<N>.<ext>, from a keyframe. on_split(old, part, path, at_ns) is called on
+        # the streaming thread (under the clip lock, so it must be quick) and then owns `old`
+        # (it must finish() it); without one the backend finishes it on a thread itself.
+        self.part_max_s = DEFAULT_PART_MAX_S
+        self.on_split: Callable[[ClipWriter, int, Path, int], None] | None = None
+        self.part = 0  # the part being recorded (1 = the file the hub named), 0 when idle
+        self._first_path: Path | None = None
+        self._next: ClipWriter | None = None  # the prepared next part
+        self._preparing = False
+        self._prepare_after_ns = 0  # clip time before which no (new) preparation starts
+        self._generation = 0  # bumps on every start/stop and split: a late preparation is dropped
         self._latest_jpeg: bytes | None = None
         self._good_jpeg: bytes | None = None
         self.zoom = 1.0
@@ -259,7 +294,57 @@ class Backend:
                 if not keyframe:
                     return
                 self._waiting_key = False
-        clip.push(data if data is not None else _bytes(buf), caps, buf.pts, buf.duration)
+            part_max_ns = int(self.part_max_s * 1e9)
+            elapsed = clip.duration_ns
+            if (self._next is None and not self._preparing and elapsed >= self._prepare_after_ns
+                    and elapsed >= part_max_ns - int(min(PREPARE_S, self.part_max_s / 2) * 1e9)):
+                self._preparing = True
+                threading.Thread(target=self._prepare, args=(self._generation, self.part_path(self.part + 1)),
+                                 name=f"part-{self.label}", daemon=True).start()
+            # (Half a frame of slack: 30 fps frames are 33333333 ns, so 30 of them fall 10 ns short.)
+            if keyframe and self._next is not None and elapsed + clip.last_frame_ns // 2 >= part_max_ns:
+                # The split: this keyframe is the next part's first frame (nothing lost or doubled).
+                old, clip = clip, self._next
+                self._clip, self._next = clip, None
+                self.part += 1
+                self._generation += 1
+                self._prepare_after_ns = 0
+                at = time.monotonic_ns()
+                if self.on_split is not None:
+                    self.on_split(old, self.part, clip.path, at)
+                else:
+                    threading.Thread(target=old.finish, daemon=True).start()
+            # Pushed under the lock: a stop or a split never comes between choosing a clip and
+            # writing to it (push itself is quick: appsrc queues the buffer).
+            clip.push(data if data is not None else _bytes(buf), caps, buf.pts, buf.duration)
+
+    def part_path(self, part: int) -> Path:
+        assert self._first_path is not None
+        p = self._first_path
+        return p if part <= 1 else p.with_name(f"{p.stem}_p{part}{p.suffix}")
+
+    def _prepare(self, generation: int, path: Path) -> None:
+        """Thread: build and start the next part's pipeline (`path`, chosen under the clip lock)
+        before the split is due."""
+        writer: ClipWriter | None = None
+        try:
+            writer = ClipWriter(self.clip_chain, path)
+            writer.start()
+        except Exception as exc:
+            log.warning("next part did not start; the current one goes on",
+                        extra={"label": self.label, "file": path.name, "error": str(exc)[:300]})
+            if writer is not None:
+                writer.discard()
+            writer = None
+        with self._clip_lock:
+            self._preparing = False
+            if writer is not None and generation == self._generation and self._clip is not None:
+                self._next = writer
+                return
+            if writer is None and generation == self._generation and self._clip is not None:
+                self._prepare_after_ns = self._clip.duration_ns + int(PREPARE_RETRY_S * 1e9)
+        if writer is not None:
+            writer.discard()  # the recording stopped meanwhile
 
     async def start_recording(self, path: Path) -> int:
         if self._clip is not None:
@@ -271,19 +356,28 @@ class Backend:
         with self._clip_lock:
             self._waiting_key = True
             self._clip = clip
+            self._first_path = path
+            self.part = 1
+            self._generation += 1
+            self._prepare_after_ns = 0
         return time.monotonic_ns()
 
-    async def stop_recording(self) -> tuple[int, bool]:
-        """Returns (end ns, clean). No-op if not recording."""
+    async def stop_recording(self) -> tuple[int, bool, Path | None, int]:
+        """Returns (end ns, clean, file of the last part, its part number). No-op if not recording."""
         end = time.monotonic_ns()
         with self._clip_lock:
             clip, self._clip = self._clip, None
+            spare, self._next = self._next, None
+            part, self.part = self.part, 0
+            self._generation += 1
+        if spare is not None:
+            await asyncio.to_thread(spare.discard)
         if clip is None:
-            return end, True
+            return end, True, None, 0
         ok = await asyncio.to_thread(clip.finish)
         if clip.frames == 0:
             ok = False
-        return end, ok
+        return end, ok, clip.path, part
 
     def jpeg(self, max_width: int, quality: float, max_bytes: int) -> bytes | None:
         """The latest frame as a JPEG no wider than max_width (Pillow), or None."""
@@ -335,6 +429,16 @@ def find_v4l2(match: str) -> str | None:
     return None
 
 
+def webcam_chain(encoder: str) -> str:
+    """MJPEG -> H.264 for a webcam clip. The C920 delivers about 28 fps, not 30: videorate fills
+    the missing frames from the source timestamps (it repeats the previous one), so the file is a
+    constant 30 fps and as long as the take really was. No jpegparse: it re-stamps the frames from
+    the caps framerate (frame count x 33.3 ms), which hides the gaps; appsrc already sends whole
+    JPEG frames."""
+    return ("jpegdec ! videorate ! video/x-raw,framerate=30/1 ! videoconvert "
+            f"! video/x-raw,format=NV12,framerate=30/1 ! {encoder} ! h264parse")
+
+
 class WebcamBackend(Backend):
     """UVC webcam sending MJPEG (C920: 1080p30). Recorded as H.264 on the GPU (VA-API)."""
 
@@ -350,8 +454,7 @@ class WebcamBackend(Backend):
         self.device: str | None = None
         self.size = self.FORMATS[0]
         self.focus_locked = False
-        self.clip_chain = ("jpegparse ! jpegdec ! videoconvert ! video/x-raw,format=NV12,framerate=30/1 "
-                           f"! vah264enc bitrate={bitrate_kbps} rate-control=vbr key-int-max=30 ! h264parse")
+        self.clip_chain = webcam_chain(f"vah264enc bitrate={bitrate_kbps} rate-control=vbr key-int-max=30")
         self.sources = [Source(label, self._describe, self._on_sample, self._apply_controls)]
 
     def _describe(self) -> str | None:

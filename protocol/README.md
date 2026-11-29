@@ -21,8 +21,8 @@ the same change as every implementation it affects.
 | `messages/preview.stop.schema.json` | hub -> node: stop the monitor preview now (ok if none runs) |
 | `messages/session.status.schema.json` | hub -> node, informational: `{session_id\|null, state, user_hold}` of the latest session; sent on every change and after each handshake; reply `{ok}`, failures ignored |
 | `messages/settings.changed.schema.json` | node -> hub: `{changes, source: "local", age_ms?}` when settings change on the phone itself (zoom taps) |
-| `messages/part.started.schema.json` | node -> hub: `{session_id, segment_index, part, filename, start_device_ns?, age_ms?}` |
-| `messages/part.ended.schema.json` | node -> hub: `{session_id, segment_index, part, filename, bytes, end_device_ns?, age_ms?}` |
+| `messages/part.started.schema.json` | node -> hub: `{session_id, segment_index, part, filename, start_device_ns?, age_ms?, reason?}` (1.4: `reason` `file_cap` / `reconfigure` on a split) |
+| `messages/part.ended.schema.json` | node -> hub: `{session_id, segment_index, part, filename, bytes, end_device_ns?, age_ms?, reason?}` (1.4: `reason` `file_cap` / `reconfigure` / `stop` / `interrupted`) |
 | `messages/collect.request.schema.json` | hub -> node: `{session_id, files:[{filename, start_hub_ns?}]}`; reply at once, then upload each file (`http.md`) |
 | `messages/file.complete.schema.json` | node -> hub: `{session_id, filename, bytes, sha256}` after a file's last chunk; the hub verifies, then the file is collected |
 | `messages/file.failed.schema.json` | node -> hub: `{session_id, filename, reason}`: missing on the phone, or the upload gave up |
@@ -58,8 +58,9 @@ Message file names are `<type>.schema.json`.
 - Schemas are strict (`additionalProperties: false`). Hub and nodes ship together, and any new
   field or type needs a matching hub update: bump the minor version for additive changes, the
   major version for breaking ones.
-- Current version: **1.3** (1.1 added `preview.start` / `preview.stop`, 1.2 added
-  `session.status`, 1.3 added `health.report`). The hub stamps its own frames `1.3` and accepts any `1.x` from nodes; the iOS app sends `health.report` at `1.3` and its other frames at `1.0`, which is fine
+- Current version: **1.4** (1.1 added `preview.start` / `preview.stop`, 1.2 added
+  `session.status`, 1.3 added `health.report`, 1.4 the optional `reason` on `part.started` /
+  `part.ended`). The hub stamps its own frames `1.4` and accepts any `1.x` from nodes; the iOS app sends `health.report` at `1.3` and its other frames at `1.0`, which is fine
   (a node that doesn't know a newer hub command answers it with an `error` or ignores it).
 - JSON fields are snake_case; types are dotted `noun.verb`; times are int64 `*_hub_ns` /
   `*_device_ns`.
@@ -84,6 +85,20 @@ answer is logged as `node.reply_unmatched`. Node events (`part.started`, `part.e
   `test-shot_iphone17_01.mov`. The node uses the name as is (the iOS app stores it in
   `Documents/<session_id>/`). A node that has to split a clip appends `_p2`, `_p3` and reports
   `part` 2, 3. Segment numbers are hub-internal: they appear in the manifest, not in file names.
+- **Splits (1.4):** a node that splits a clip by itself sends `part.ended {part: N, reason}` for
+  the closed file, then `part.started {part: N+1, reason}` for the next, with the same `reason`:
+  `file_cap` (the file reached its size or length cap) or `reconfigure`. No frame is lost or
+  duplicated across the split and each part is a complete file starting at 0. The hub treats it
+  as the same recording continuing: the camera stays live, keeps its `duration_s` auto-stop and
+  its clip is one clip in the timeline. If no `part.started` follows within 10 s, the hub logs
+  `part.split_stalled` and takes the camera out of the live set (not while it is offline); a
+  late `part.started` makes it live again with its original auto-stop deadline.
+  `part.ended` without a `reason`, or with `stop` / `interrupted`, means the recording stopped.
+  A pre-1.4 node that splits without a `reason` (the iPhone's MOV has no cap, so it doesn't) is
+  not a seamless split: its `part.ended` takes the camera out of the live set and cancels its
+  auto-stop; the following `part.started` (`part` > 1, its current clip) makes it live again,
+  without the auto-stop. Send the `reason`. The local cameras split every `part_max_s`
+  (hub.toml `[[camera]]`, default 3600 s) at a keyframe.
 - **Timing is the hub's clock only.** A part starts at the `hub_ns` when `part.started` arrives
   and ends at the `hub_ns` when `part.ended` arrives (`start_hub_ns` / `end_hub_ns` in the
   manifest, plus `start_wall` / `end_wall` in local ISO-8601). `start_device_ns` /

@@ -90,6 +90,9 @@ AUTO_STOP_RETRY_MAX_S = 5.0
 AUTO_RETRY_DELAYS_S = (10.0, 30.0, 60.0)
 # A camera back from a hub restart whose record.start fails is tried again after these delays.
 RESTART_RETRY_S = (1.0, 2.0, 4.0)
+SPLIT_REASONS = ev.SPLIT_REASONS
+# How long the hub waits for that next part.started before taking the camera out of the live set.
+SPLIT_GRACE_S = 10.0
 # Why a camera offline at a keypad resume is restarted when it is back.
 RESUME_RESTART = "reconnect after resume"
 # Restart reasons whose failed record.start is retried (a camera just back may need a moment).
@@ -410,6 +413,11 @@ class SessionService:
         # camera is restarted after a hub restart; and which session each timer belongs to.
         self._auto_stop_due: dict[str, tuple[int, str, float]] = {}
         self._timer_session: dict[str, str] = {}
+        # node_id -> the grace timer of a split (part.ended reason file_cap) waiting for its next part.
+        self._split_grace: dict[str, Cancellable] = {}
+        # node_id -> the auto-stop (deadline ns, name, duration_s) of a split that lapsed: re-armed
+        # if a late next part.started makes the camera live again.
+        self._split_parked: dict[str, tuple[int, str, float]] = {}
         # node_ids with a record.start in flight: their part.started is expected, not stray.
         self._starting: set[str] = set()
         # node_id -> hub_ns its live link closed (Story 4.2), until it reconnects: the estimated
@@ -1963,7 +1971,7 @@ class SessionService:
         if mtype == "part.started":
             device.recording_state = {"recording": True, "session_id": msg["session_id"],
                                       "segment_index": msg["segment_index"], "part": msg["part"]}
-        else:
+        elif msg.get("reason") not in SPLIT_REASONS:  # a split: still recording, the next part follows
             device.recording_state = {"recording": False}
         # By session_id: a late part event of an older session lands in that session's manifest.
         s = self.sessions.get(msg["session_id"])
@@ -1990,6 +1998,7 @@ class SessionService:
             seg.parts.append(part)
         s.devices.setdefault(device.node_id, SessionDevice(device.label, device.capabilities.get("model")))
         if mtype == "part.started":
+            self._cancel_split_grace(device.node_id)
             part.start_hub_ns, part.start_wall = now, wall
             part.start_device_ns = msg.get("start_device_ns")
             self._events.append(ev.PART_STARTED, node_id=device.node_id, label=device.label, name=clip.name,
@@ -2002,6 +2011,11 @@ class SessionService:
                 # The node split its current clip (its part.ended took it out of the live set),
                 # e.g. queued during a Wi-Fi drop: the same recording, live again.
                 self._set_live(s, device, True, "split")
+                parked = self._split_parked.pop(device.node_id, None)
+                if parked is not None and self._scheduler is not None:
+                    # Its split lapsed earlier: the original deadline again (0: it has passed, stop now).
+                    left = max(0.0, (parked[0] - self._clock.monotonic_ns()) / 1e9)
+                    self._schedule_auto_stop(s, device.node_id, left, parked[1], parked[2])
             elif s.state is not State.RECORDING or not expected:
                 if stem in s.restored_stems and s.state in (State.RECORDING, State.PAUSED):
                     # A clip from before a hub restart: the hub lost track, the camera did not.
@@ -2028,10 +2042,18 @@ class SessionService:
             self._events.append(ev.PART_ENDED, node_id=device.node_id, label=device.label, name=clip.name,
                                 end_hub_ns=now, **body)
             # The node ended its last open part by itself (interruption, backgrounding): not live.
+            # A split (reason file_cap / reconfigure) is the same recording going on: it stays
+            # live with its auto-stop, unless the next part doesn't come within SPLIT_GRACE_S.
             still_open = any(p.open and p.node_id == device.node_id for g in s.segments for p in g.parts)
+            split = msg.get("reason") in SPLIT_REASONS
+            if not split:
+                self._cancel_split_grace(device.node_id)
             if not still_open and device.node_id in s.live:
-                self._cancel_auto_stop(device.node_id)
-                self._set_live(s, device, False, "part.ended")
+                if split:
+                    self._start_split_grace(s, device, msg["filename"], msg["reason"])
+                else:
+                    self._cancel_auto_stop(device.node_id)
+                    self._set_live(s, device, False, "part.ended")
         if new_part and s.state in (State.COLLECTING, State.DONE):
             # A late part of a finished session: collect it too.
             if s.state is State.DONE:
@@ -2052,6 +2074,42 @@ class SessionService:
                                 session_id=session_id, reason=reason, result=result)
 
         self._scheduler.call_later(0, stop)
+
+    # --- splits (Story 4.4) -------------------------------------------------------------------
+
+    def _start_split_grace(self, s: Session, device: Device, filename: str, reason: str) -> None:
+        """A node split its clip: wait SPLIT_GRACE_S for the next part.started (which cancels this)."""
+        self._cancel_split_grace(device.node_id)
+        if self._scheduler is None:
+            return  # no timers: the camera simply stays live
+        node_id, session_id = device.node_id, s.session_id
+
+        async def lapse() -> None:
+            if self._split_grace.pop(node_id, None) is None:
+                return
+            s2 = self.sessions.get(session_id)
+            if s2 is None or node_id not in s2.live:
+                return  # stopped, paused or ended meanwhile
+            if any(p.open and p.node_id == node_id for p in s2.parts):
+                return  # a next part did start
+            if node_id in self._offline_since:
+                return  # offline: its queued events and the reconnect reconciliation decide
+            d = self._registry.get(node_id) or device
+            self._events.append(ev.PART_SPLIT_STALLED, session_id=session_id, node_id=node_id, label=d.label,
+                                filename=filename, reason=reason, waited_s=SPLIT_GRACE_S)
+            due = self._auto_stop_due.get(node_id)
+            self._cancel_auto_stop(node_id)
+            if due is not None:
+                self._split_parked[node_id] = due
+            self._set_live(s2, d, False, "split did not continue")
+            self._save(s2)
+
+        self._split_grace[node_id] = self._scheduler.call_later(SPLIT_GRACE_S, lapse)
+
+    def _cancel_split_grace(self, node_id: str) -> None:
+        timer = self._split_grace.pop(node_id, None)
+        if timer is not None:
+            timer.cancel()
 
     # --- auto-stop (start_recording duration_s) ------------------------------------------------
 
@@ -2142,6 +2200,8 @@ class SessionService:
 
     def _set_live(self, s: Session, device: Device, live: bool, reason: str) -> None:
         if live:
+            if reason != "split":
+                self._split_parked.pop(device.node_id, None)  # a new recording: its own auto-stop
             s.live[device.node_id] = None
         else:
             s.live.pop(device.node_id, None)

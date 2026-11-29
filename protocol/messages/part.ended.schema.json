@@ -53,6 +53,15 @@
       "type": "integer",
       "minimum": 0,
       "description": "Optional: ms between the event happening on the node and it being sent (events queued during a link outage). The hub subtracts it from the arrival time; no clock sync needed."
+    },
+    "reason": {
+      "enum": [
+        "file_cap",
+        "reconfigure",
+        "stop",
+        "interrupted"
+      ],
+      "description": "Optional (1.4): why this part ended. file_cap or reconfigure: a split, the next part.started (part + 1) follows and the camera keeps recording (the hub waits 10 s for it). stop: record.stop. interrupted: the node stopped by itself. Absent means the recording stopped."
     }
   }
 }

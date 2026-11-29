@@ -41,6 +41,7 @@ import contextlib
 import hashlib
 import json
 import os
+import re
 import sys
 import time
 import urllib.error
@@ -308,6 +309,27 @@ class FakeCamera:
             self.session_status = {k: msg[k] for k in ("session_id", "state", "user_hold")}
             return [_frame("reply", ok=True) | {"id": mid}]
         return []  # unknown frames are ignored, like the phone
+
+    def split(self, reason: str | None = "file_cap") -> list[dict[str, Any]]:
+        """The node splits its recording into the next part (protocol 1.4, Story 4.4):
+        part.ended of the current file, then part.started of <stem>_p<N>.<ext>, both with
+        `reason` (None: a pre-1.4 node, no reason). Send them with the link's on_frame."""
+        r = self.recording
+        assert r is not None, "not recording"
+        stem = re.sub(r"_p[0-9]+$", "", r["filename"].rsplit(".", 1)[0])
+        ext = r["filename"].rsplit(".", 1)[1]
+        part = r["part"] + 1
+        name = f"{stem}_p{part}.{ext}"
+        self.files[(r["session_id"], name)] = os.urandom(self.clip_bytes)
+        extra = {"reason": reason} if reason else {}
+        ended = _frame("part.ended", session_id=r["session_id"], segment_index=r["segment_index"], part=r["part"],
+                       filename=r["filename"], bytes=len(self.files.get((r["session_id"], r["filename"]), b"")),
+                       **extra)
+        self.recording = {**r, "part": part, "filename": name}
+        started = _frame("part.started", session_id=r["session_id"], segment_index=r["segment_index"], part=part,
+                         filename=name, **extra)
+        v = {"v": "1.4"} if reason else {}
+        return [ended | v, started | v]
 
     @staticmethod
     def health_report(**values: Any) -> dict[str, Any]:

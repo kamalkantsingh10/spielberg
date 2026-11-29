@@ -375,6 +375,7 @@ class Hub:
         for c in self.config.cameras:
             backend = (WebcamBackend(c.label, c.device, c.bitrate_kbps, c.controls) if c.kind == "v4l2"
                        else IpCamBackend(c.label, c.host, c.user, c.password))
+            backend.part_max_s = c.part_max_s
             tasks.append(asyncio.create_task(run_camera(backend, self.config.node_port), name=f"camera-{c.label}"))
         try:
             await asyncio.gather(*tasks)

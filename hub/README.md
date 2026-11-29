@@ -583,6 +583,7 @@ device = "C920"        # /dev/videoN, or part of the V4L2 name
 # resets its manual exposure when the stream starts). Example: a fixed exposure for room lights.
 # The C920 streams only 7.8 / 15.6 / 31.2 ms (78 / 156 / 312); 156 is about a 180-degree shutter.
 # controls = ["auto_exposure=1", "exposure_time_absolute=156", "gain=65"]
+# part_max_s = 3600    # a longer recording goes on in its next part (_p2, _p3 ...); 60-6900
 
 [[camera]]
 kind = "onvif"         # IP camera: RTSP H.265 recorded as is, zoom over ONVIF
@@ -602,6 +603,24 @@ password = "..."
 - **Crash-safe files.** qtmux keeps the index in 2 h of reserved space at the start of the file
   and rewrites it every second, so a clip is playable even if the hub dies. Cost: about 8 MB of
   padding per clip.
+- **Long recordings split into parts (Story 4.4).** Because that index covers 2 h, a camera
+  splits its recording every `part_max_s` (per `[[camera]]`, default 3600 s, allowed 60-6900 s)
+  at the next keyframe: `shot_webcam_01.mov`, `shot_webcam_01_p2.mov`, `_p3` ... (webcam frames
+  are all keyframes; the IP camera has one every second). The webcam's ~28 fps is filled to a
+  constant 30 fps from its timestamps (`videorate`), so a file is as long as the take. The next
+  part's pipeline is built a few seconds early, so the switch loses and doubles no frame, and
+  each part is a complete file that starts at 0. The camera sends `part.ended` then `part.started` with `reason: "file_cap"`
+  (protocol 1.4); the hub keeps it live, keeps its `duration_s` auto-stop, shows the split in
+  `timeline.txt` as `↪ webcam next part`, lists every part of the segment in order in the
+  manifest and collects them all. If a split's next part doesn't arrive within 10 s, the hub logs
+  `part.split_stalled` and takes the camera out of the live set (not while it is offline); a
+  later `part.started` makes it live again with its original `duration_s` deadline. The
+  iPhones record MOV with no size cap and don't split. To join the parts into one file:
+
+  ```sh
+  printf "file '%s'\n" shot_webcam_01.mov shot_webcam_01_p*.mov > list.txt   # _p2.._p9 in order; list _p10+ by hand
+  ffmpeg -f concat -safe 0 -i list.txt -c copy shot_webcam_01_joined.mov
+  ```
 - **IP camera zoom is timed.** This camera reports no zoom position and drops AbsoluteMove, so the
   hub zooms fully out at start (1x, end stop) and moves for the fraction of the 5 s wide-to-tele
   travel the log-zoom distance needs; 1x and 12x drive into the end stops, which re-zeroes the
