@@ -19,6 +19,8 @@ import UIKit
 /// its ttl lapses, a `preview.stop` arrives, or the link drops.
 /// A `session.status` (informational) is published as `sessionStatus` for the status line
 /// (paused / armed / collecting); cleared when the link drops (the hub resends it after the handshake).
+/// A `health.report` (raw battery, free storage, heat, mic route, signing expiry; `HealthMonitor`)
+/// goes out after the handshake, every 30 s, and when one of them changes; only while linked.
 ///
 /// Threading: everything runs on the main queue (browser, resolver and
 /// URLSession delegate callbacks are all delivered there).
@@ -116,6 +118,9 @@ final class HubClient: NSObject, ObservableObject {
     private var awaitingPong = false
     private var notificationToken: NSObjectProtocol?
     private var backgroundToken: NSObjectProtocol?
+    private let health = HealthMonitor()
+    private var healthTimer: Timer?
+    private static let healthInterval: TimeInterval = 30
 
     // MARK: Lifecycle
 
@@ -142,6 +147,10 @@ final class HubClient: NSObject, ObservableObject {
         backgroundToken = NotificationCenter.default.addObserver(
             forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main
         ) { [weak self] _ in self?.uploader.setPaused(true, reason: .background) }
+        health.onChange = { [weak self] in self?.sendHealth() }
+        healthTimer = Timer.scheduledTimer(withTimeInterval: Self.healthInterval, repeats: true) { [weak self] _ in
+            self?.sendHealth()
+        }
         status = .searching
         loadNodeID()
         notificationToken = NotificationCenter.default.addObserver(
@@ -361,6 +370,7 @@ final class HubClient: NSObject, ObservableObject {
             self.send(frame, on: task)
             self.reportSent = true
             self.flushPendingEvents(on: task)
+            self.sendHealth()
             self.startPing(on: task)
             // Connected (and backoff reset) only if the hub keeps the link after the
             // report; a rejected report closes it first and keeps the backoff growing.
@@ -529,6 +539,15 @@ final class HubClient: NSObject, ObservableObject {
         default:
             break
         }
+    }
+
+    /// Raw health values (protocol 1.3); never queued: the next report after a reconnect is fresh.
+    private func sendHealth() {
+        guard let task = socket, reportSent else { return }
+        var frame = health.report()
+        frame["v"] = "1.3"
+        frame["id"] = Self.newID()
+        send(frame, on: task)
     }
 
     /// `file.complete` / `file.failed` from the uploader. Only sent while linked: queued ones

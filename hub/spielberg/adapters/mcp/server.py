@@ -201,7 +201,13 @@ def build_mcp(
         unavailable), screen_on, recording: {clip, file, start_hub_ns} or null, error, codec,
         container, fps, audio, part_max_s}; `keypad` is the pad's connection {connected, detail,
         hub_ns}. session.pending_restart lists cameras offline at a keypad resume, restarted when
-        they reconnect."""
+        they reconnect. Health: each device's `health` {battery_pct, charging, free_bytes,
+        thermal_state, audio_route, signing_expires_at, age_s, warnings} (raw values, null =
+        unknown), `hub_disk` {path, free_bytes, need_bytes, age_s, error, warnings} and `warnings`
+        [{code: STORAGE_LOW|BATTERY_LOW|SIGNING_EXPIRING, device, message}] in force while a session
+        is open (session.remaining_s is the planned time left). Each warning is also logged once
+        as event health.warning when it starts and health.cleared when it stops; mic route
+        changes are health.audio_route, heat health.thermal (report-only)."""
         status = sessions.status()
         for d in status["devices"]:
             d["last_snapshot"] = snapshots.last_snapshot(d["node_id"])

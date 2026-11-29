@@ -161,10 +161,24 @@ function updateTile(t, d, session) {
     t.uploadText.textContent = `${u.files_done}/${u.files_total} files · ${pct.toFixed(0)}%`;
   }
 
-  const h = d.health || {};
-  const dash = (v) => (v === null || v === undefined ? "—" : v);
   updateTotal(t, session);
-  t.health.textContent = `battery ${dash(h.battery)} · thermal ${dash(h.thermal)} · storage ${h.free_storage == null ? "—" : bytes(h.free_storage)}`;
+  updateHealth(t, d.health || {});
+}
+
+const HOT = new Set(["serious", "critical"]);
+const WARN_TEXT = { STORAGE_LOW: "storage low", BATTERY_LOW: "battery low", SIGNING_EXPIRING: "app expiring" };
+
+// Health line: battery % (⚡ charging), free GB, heat only when serious/critical; a badge per warning.
+function updateHealth(t, h) {
+  const parts = [];
+  if (h.battery_pct != null) parts.push(`battery ${Math.round(h.battery_pct)} %${h.charging ? " ⚡" : ""}`);
+  if (h.free_bytes != null) parts.push(`${bytes(h.free_bytes)} free`);
+  if (HOT.has(h.thermal_state)) parts.push(`heat ${h.thermal_state}`);
+  const text = el("span", "mono", parts.length ? parts.join(" · ") : "—");
+  if (h.age_s != null) text.title = `reported ${Math.round(h.age_s)} s ago` + (h.audio_route ? ` · mic ${h.audio_route}` : "");
+  const badges = (h.warnings || []).map((c) => el("span", "badge", WARN_TEXT[c] || c));
+  t.health.replaceChildren(text, ...badges);
+  t.el.classList.toggle("warning", badges.length > 0 || HOT.has(h.thermal_state));
 }
 
 function makeScreenTile() {
@@ -244,7 +258,9 @@ function renderHeader(data) {
   $("keypad").className = "conn " + (kp && kp.connected ? "on" : "off");
   $("keypad").title = kp ? kp.detail || "" : "";
   const disk = data.hub.disk;
-  $("disk").textContent = disk ? `hub disk ${bytes(disk.free_bytes)} free` : "hub disk —";
+  const low = (data.hub.disk_warnings || []).length > 0;
+  $("disk").textContent = (disk ? `hub disk ${bytes(disk.free_bytes)} free` : "hub disk —") + (low ? " · LOW" : "");
+  $("disk").className = "mono" + (low ? " warn-text" : "");
   $("disk").title = disk ? disk.path : "";
 }
 

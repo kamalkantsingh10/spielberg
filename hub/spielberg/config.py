@@ -9,6 +9,7 @@ import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from spielberg.core.health import HealthThresholds
 from spielberg.core.ports import BUTTONS
 from spielberg.core.session import DEFAULT_KEYPAD_ACTIONS, DEFAULT_STOP_CONFIRM_S
 from spielberg.core.session import KEYPAD_ACTIONS as SESSION_KEYPAD_ACTIONS
@@ -65,6 +66,11 @@ auto_collect = true
 # container = "mp4"     # or "mkv"
 # audio = true
 # bitrate_kbps = 12000  # screen video bitrate; ~5 GB per hour at 4K
+# [health]                 # warnings before anything is lost (only while a session is open)
+# battery_low_pct = 20     # BATTERY_LOW at or below this, when not charging
+# bits_per_pixel = 0.2     # storage estimate: width x height x fps x this (4K30 ~ 50 Mbit/s)
+# storage_margin = 1.1     # STORAGE_LOW when free < estimate for the remaining planned time x this
+# check_interval_s = 60    # how often the hub measures its own session disk and re-checks
 """
 
 KEYPAD_BUTTONS = BUTTONS
@@ -102,6 +108,17 @@ class ScreenConfig:
 
 
 @dataclass(frozen=True)
+class HealthConfig:
+    battery_low_pct: float = 20.0
+    bits_per_pixel: float = 0.2
+    storage_margin: float = 1.1
+    check_interval_s: float = 60.0
+
+    def thresholds(self) -> HealthThresholds:
+        return HealthThresholds(self.battery_low_pct, self.bits_per_pixel, self.storage_margin)
+
+
+@dataclass(frozen=True)
 class LocalCameraConfig:
     """A camera the hub records itself ([[camera]] in hub.toml)."""
     kind: str  # "v4l2" (USB webcam) or "onvif" (IP camera)
@@ -130,6 +147,7 @@ class HubConfig:
     path: Path | None = None
     keypad: KeypadConfig = field(default_factory=KeypadConfig)
     screen: ScreenConfig = field(default_factory=ScreenConfig)
+    health: HealthConfig = field(default_factory=HealthConfig)
     cameras: tuple[LocalCameraConfig, ...] = ()
 
 
@@ -176,6 +194,7 @@ def load_config(path: Path | None = None) -> HubConfig:
         path=path,
         keypad=_keypad(data.get("keypad", {}), path),
         screen=_screen(data.get("screen", {}), path),
+        health=_health(data.get("health", {}), path),
         cameras=_cameras(data.get("camera", []), path),
     )
 
@@ -285,6 +304,26 @@ def _screen(data: object, path: Path) -> ScreenConfig:
     if isinstance(bitrate, bool) or not isinstance(bitrate, int) or not 1000 <= bitrate <= 100000:
         raise ValueError(f"{path}: screen.bitrate_kbps must be an integer 1000-100000")
     return ScreenConfig(part_max_s=float(part_max_s), codec=codec, container=container, audio=audio, bitrate_kbps=bitrate)
+
+
+def _health(data: object, path: Path) -> HealthConfig:
+    if not isinstance(data, dict):
+        raise ValueError(f"{path}: [health] must be a table")
+    defaults = HealthConfig()
+
+    def number(name: str, default: float, lo: float, hi: float) -> float:
+        value = data.get(name, default)
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) \
+                or not lo <= value <= hi:
+            raise ValueError(f"{path}: health.{name} must be a number {lo:g}-{hi:g}")
+        return float(value)
+
+    return HealthConfig(
+        battery_low_pct=number("battery_low_pct", defaults.battery_low_pct, 0, 100),
+        bits_per_pixel=number("bits_per_pixel", defaults.bits_per_pixel, 0.001, 10),
+        storage_margin=number("storage_margin", defaults.storage_margin, 1, 10),
+        check_interval_s=number("check_interval_s", defaults.check_interval_s, 0.05, 3600),
+    )
 
 
 def _port(value: object, name: str) -> int:

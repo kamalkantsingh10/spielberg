@@ -43,6 +43,17 @@ from . import events as ev
 from .camera_settings import DEFAULT_ZOOM_DURATION_S, FORMAT_KEYS, applied_from_reply, build_configure
 from .errors import DEVICE_OFFLINE, INVALID_STATE, UNSUPPORTED, USER_PAUSED, HubError
 from .events import EventLog
+from .health import (
+    HUB_DEVICE,
+    CameraHealth,
+    HealthThresholds,
+    Warnings,
+    evaluate,
+    hub_need_bytes,
+    remaining_s,
+    report_values,
+    thermal_changed,
+)
 from .ports import (
     Cancellable,
     Clock,
@@ -259,6 +270,9 @@ class Session:
     # event-log seq just before session.created (the session's events all come after it).
     created_wall: datetime | None = None
     first_seq: int = 0
+    # Health warnings in force (Story 4.1): (code, device label) -> message. Diffed after every
+    # evaluation, so health.warning / health.cleared are logged only when one starts or stops.
+    health_active: Warnings = field(default_factory=dict)
 
     def csv_rows(self) -> list[dict[str, str]]:
         return [p.csv_row() for seg in self.segments for p in seg.parts]
@@ -341,6 +355,8 @@ class SessionService:
         keypad_actions: dict[str, str] | None = None,
         keypad_wait_s: float = 10.0,
         stop_confirm_s: float = DEFAULT_STOP_CONFIRM_S,
+        health: HealthThresholds | None = None,
+        local_cameras: Iterable[str] = (),
     ) -> None:
         self._clock = clock
         self._wall = wall
@@ -386,9 +402,15 @@ class SessionService:
         self._stop_token = 0
         self._keypad_key: str | None = None
         self.keypad: dict[str, Any] = {"connected": False, "detail": "waiting for the keypad", "hub_ns": None}
+        # Health (Story 4.1): thresholds, the labels of the cameras that record onto the hub disk,
+        # and the hub's own session disk as last measured by the app (the core does no I/O).
+        self._health = health or HealthThresholds()
+        self._local_cameras = frozenset(local_cameras)
+        self.hub_disk: dict[str, Any] = {"path": None, "free_bytes": None, "error": "not measured yet",
+                                         "hub_ns": None}
         registry.set_node_event_sink(self.on_node_event)
         registry.set_node_ready_sink(self.on_node_ready)
-        registry.add_node_disconnect_sink(self._refresh_timelines)
+        registry.add_node_disconnect_sink(self._on_node_disconnect)
 
     # --- MCP-facing operations --------------------------------------------------------------
 
@@ -451,6 +473,7 @@ class SessionService:
 
         results = await _each(cameras, configure)
         self._save(s)
+        self.check_health()
         return s, results
 
     def _make_session_dir(self, folder: str, base_id: str) -> tuple[str, str]:
@@ -1337,9 +1360,12 @@ class SessionService:
         if active and s is not None:
             s.settings_changes.append(entry)
             self._save(s)
+        if all(k in changes for k in FORMAT_KEYS):
+            self.check_health()  # the storage estimate follows the format
 
     def status(self) -> dict[str, Any]:
         s = self.session
+        now = self._clock.monotonic_ns()
         open_parts: dict[str, Part] = {}
         if s is not None and s.state is State.RECORDING:
             for seg in s.segments:
@@ -1363,6 +1389,7 @@ class SessionService:
                     ),
                     "hello_recording_state": copy.deepcopy(d.recording_state),
                     "settings": d.settings.to_dict(),
+                    "health": self._device_health(d, now),
                 }
             )
         session = None
@@ -1381,11 +1408,111 @@ class SessionService:
                 "user_hold": s.user_hold,
                 "resume_live": [s.devices[n].label for n in s.resume_live],
                 "pending_restart": [s.devices[n].label for n in s.pending_restart],
+                "remaining_s": round(self._remaining(s, now)) if s.state in OPEN_STATES else None,
             }
         collecting = [self._collection_summary(c) for c in self.sessions.values()
                       if c.state is State.COLLECTING and c is not s]
+        active = s.health_active if s is not None and s.state in OPEN_STATES else {}
+        hub_disk = {k: self.hub_disk[k] for k in ("path", "free_bytes", "error")}
+        hub_disk["age_s"] = self._age_s(self.hub_disk["hub_ns"], now)
+        hub_disk["need_bytes"] = (
+            round(hub_need_bytes(self._health_cameras(s), self._remaining(s, now), self._health))
+            if s is not None and s.state in OPEN_STATES else None
+        )
+        hub_disk["warnings"] = [code for code, dev in active if dev == HUB_DEVICE]
         return {"session": session, "collecting": collecting, "devices": devices, "busy": self._busy,
-                "screen": self.screen_status(), "keypad": dict(self.keypad)}
+                "screen": self.screen_status(), "keypad": dict(self.keypad), "hub_disk": hub_disk,
+                "warnings": [{"code": code, "device": dev, "message": msg} for (code, dev), msg in active.items()]}
+
+    # --- health (Story 4.1, AD-11): nodes report raw values, the core judges --------------------
+
+    def set_hub_disk(self, path: str | None, free_bytes: int | None, error: str | None = None) -> None:
+        """The app measured the session disk (free_bytes None: not measurable, with why). Re-evaluates.
+        A failed measurement keeps the last good free_bytes, so one hiccup doesn't clear a warning."""
+        if free_bytes is None:
+            self.hub_disk.update(error=error, hub_ns=self._clock.monotonic_ns())
+        else:
+            self.hub_disk = {"path": path, "free_bytes": free_bytes, "error": error,
+                             "hub_ns": self._clock.monotonic_ns()}
+        self.check_health()
+
+    def _on_node_disconnect(self, device: Device) -> None:
+        """A camera went offline: its timeline line, and its warnings clear (it is no longer judged)."""
+        self._refresh_timelines(device)
+        self.check_health()
+
+    def check_health(self) -> None:
+        """Evaluate every threshold and log what started or stopped holding. Only an open session
+        has warnings; a session that is no longer open has its warnings cleared."""
+        s = self.session
+        is_open = s is not None and s.state in OPEN_STATES
+        for other in self.sessions.values():
+            if other.health_active and (other is not s or not is_open):
+                for code, dev in list(other.health_active):
+                    self._events.append(ev.HEALTH_CLEARED, session_id=other.session_id, code=code, device=dev,
+                                        reason=f"session {other.state.value}")
+                other.health_active = {}
+        if not is_open or s is None:
+            return
+        now = self._clock.monotonic_ns()
+        cameras = self._health_cameras(s)
+        # The wall clock only for a signing expiry (it is the one absolute time a node reports).
+        wall = self._wall.local_now() if any(c.values.get("signing_expires_at") for c in cameras) else None
+        current = evaluate(cameras, self.hub_disk["free_bytes"], self._remaining(s, now), wall, self._health)
+        for key, message in current.items():
+            if key not in s.health_active:
+                self._events.append(ev.HEALTH_WARNING, session_id=s.session_id, code=key[0], device=key[1],
+                                    message=message)
+        for key in s.health_active:
+            if key not in current:
+                self._events.append(ev.HEALTH_CLEARED, session_id=s.session_id, code=key[0], device=key[1])
+        s.health_active = current
+
+    def _on_health_report(self, device: Device, msg: dict[str, Any], now: int) -> None:
+        before = device.health if device.health_hub_ns is not None else None
+        values = report_values(msg, before)
+        device.health, device.health_hub_ns = values, now
+        s = self.session
+        sid = {"session_id": s.session_id} if s is not None and s.state in OPEN_STATES else {}
+        route_before, route_after = (before or {}).get("audio_route"), values["audio_route"]
+        if route_before is not None and route_after is not None and route_before != route_after:
+            self._events.append(ev.HEALTH_AUDIO_ROUTE, node_id=device.node_id, label=device.label,
+                                **{"from": route_before, "to": route_after}, **sid)
+        hot_before = before.get("thermal_state") if before is not None else None
+        if thermal_changed(hot_before, values["thermal_state"]):
+            self._events.append(ev.HEALTH_THERMAL, node_id=device.node_id, label=device.label,
+                                **{"from": hot_before, "to": values["thermal_state"]}, **sid)
+        self.check_health()
+
+    def _health_cameras(self, s: Session | None) -> list[CameraHealth]:
+        """The session's cameras plus every other connected one (their own checks only). Only a
+        connected camera's values are judged; an offline session camera still counts toward the
+        hub disk need through its format."""
+        ids = dict.fromkeys(n for n, d in (s.devices.items() if s is not None else ()) if d.kind == "camera")
+        ids.update(dict.fromkeys(d.node_id for d in self._registry.connected()))
+        out = []
+        for nid in ids:
+            d = self._registry.get(nid)
+            if d is None:
+                continue
+            sd = s.devices.get(nid) if s is not None else None
+            fmt = d.settings.format or (sd.configured if sd is not None else None) or default_format(d.capabilities)
+            values = dict(d.health) if d.connected else {}
+            out.append(CameraHealth(d.label, values, fmt, d.label in self._local_cameras, sd is not None))
+        return out
+
+    def _remaining(self, s: Session, now: int) -> float:
+        return remaining_s(s.planned_duration_s, (now - s.created_hub_ns) / 1e9)
+
+    @staticmethod
+    def _age_s(hub_ns: int | None, now: int) -> float | None:
+        return round(max(0, now - hub_ns) / 1e9, 1) if hub_ns is not None else None
+
+    def _device_health(self, d: Device, now: int) -> dict[str, Any]:
+        s = self.session
+        active = s.health_active if s is not None and s.state in OPEN_STATES else {}
+        return {**report_values(d.health), "age_s": self._age_s(d.health_hub_ns, now),
+                "warnings": [code for code, dev in active if dev == d.label]}
 
     # --- node facts (via DeviceRegistry) ------------------------------------------------------
 
@@ -1416,6 +1543,9 @@ class SessionService:
             return
         if mtype in ("file.complete", "file.failed"):
             self._on_file_event(device, msg, wall)
+            return
+        if mtype == "health.report":
+            self._on_health_report(device, msg, now)
             return
         if mtype == "part.started":
             device.recording_state = {"recording": True, "session_id": msg["session_id"],
@@ -1562,6 +1692,7 @@ class SessionService:
             ev.SESSION_STATE, session_id=s.session_id, trigger=trigger.value, before=before.value, after=after.value,
             actor=actor, **detail,
         )
+        self.check_health()  # at create and start; the end clears what is in force
 
     def _set_live(self, s: Session, device: Device, live: bool, reason: str) -> None:
         if live:

@@ -72,7 +72,11 @@ space where the session folder lives. Each camera that ever connected gets a til
   session is armed, recording or paused, so every new clip after a resume is clearly the same shoot;
 - format (`3840×2160 · 30 fps · HEVC`), zoom (`2.5×`) and the AF-L / AE-L / AWB-L lock badges;
 - upload progress (files and bytes) while its clips are collecting;
-- health (battery, thermal, free storage) as "—" until Epic 4 reports them;
+- health: battery % (⚡ while charging), free storage, and `heat serious|critical` only when hot
+  (hover for the report's age and the mic route), plus an amber badge per warning in force
+  (`storage low`, `battery low`, `app expiring`). The tile border turns amber while a warning is
+  in force or the heat is serious/critical. The header's
+  hub disk turns amber with `· LOW` while the hub disk warning holds;
 - offline cameras are greyed out with their last frame dimmed.
 
 After the cameras comes a **screen** tile (no preview): `screen on` / `screen off` (knob press),
@@ -121,7 +125,7 @@ With the fake node (`tools/fake_node.py`) the tile shows its tiny grey 16×9 fra
 | `collect_files(session_id=None)` | Re-sends `collect.request` for the clips of that session (default: the latest) that aren't collected yet; starts the collection of an `ended` session. Returns `{session_id, state, pending: [{device, filename, failed?}], collected, requests}`; `failed` is the last reason (`missing on the phone`, `sha256 mismatch ...`). `INVALID_STATE` while the session is open, `UNSUPPORTED` for an unknown id |
 | `configure_camera(device, lens=None, zoom=None, zoom_duration_s=1.0, focus_lock=None, exposure_lock=None, white_balance_lock=None, width=None, height=None, fps=None, codec=None)` | Lens, zoom, locks and/or format on one camera; only the fields given change. `lens` is a lens id from the report (= zoom to its `zoom_factor`); `zoom` is in user units (0.5 = ultra-wide, 1 = wide); lens or zoom, not both. `zoom_duration_s` is how long the move takes (0 = instant, max 30). Locks: `true` locks, `false` = continuous auto. The format is all four fields or none. Checked against the report first (`UNSUPPORTED`, nothing sent); a format change while that camera records is `INVALID_STATE`. Lens, zoom and locks work mid-recording. Returns `{device, ok, applied}` and records the change in the manifest's `settings_changes` (with a session) and as event `settings.changed` |
 | `get_snapshot(device, max_width=640, quality=0.7)` | One low-res JPEG of what that camera sees (the clip's orientation and zoom), idle or recording, without disturbing the clip. `max_width` 160-1920, `quality` 0.3-0.95. Returns MCP image content (`image/jpeg`) plus text JSON `{device, width, height, bytes, hub_ns, zoom, settings}`; `zoom` is the commanded zoom (during a ramp the frame may lag). Kept in memory only (latest per device, cleared on disconnect), never written to disk; events `snapshot.taken` (no image data) and `snapshot.failed` (`reason`: `timeout`, `refused`, `disconnected`, `rejected_upload` with `status`). Errors: `DEVICE_OFFLINE` (unknown/offline device, a disconnect while waiting, or no upload within `snapshot_timeout_s`: "snapshot timed out"), `UNSUPPORTED` (bad argument), `INVALID_STATE` (the phone's camera isn't ready) |
-| `get_status()` | Session state, live set, segment, `user_hold`, `resume_live` and `pending_restart` (keypad pause/resume), `manifest_error`, `pending_files` / `collected_files`, older sessions still `collecting`, and each device's connection, current clip, settings (format, zoom, locks) and `last_snapshot` `{hub_ns, width, height}` (or null). `screen`: `{label: "screen", state: unavailable\|idle\|recording\|error, available, reason, screen_on, recording: {clip, file, start_hub_ns} \| null, error, codec, container, fps, audio, part_max_s}` (`reason` says why it is unavailable). `keypad`: `{connected, detail, hub_ns}` |
+| `get_status()` | Session state, live set, segment, `user_hold`, `resume_live` and `pending_restart` (keypad pause/resume), `manifest_error`, `pending_files` / `collected_files`, older sessions still `collecting`, and each device's connection, current clip, settings (format, zoom, locks) and `last_snapshot` `{hub_ns, width, height}` (or null). `screen`: `{label: "screen", state: unavailable\|idle\|recording\|error, available, reason, screen_on, recording: {clip, file, start_hub_ns} \| null, error, codec, container, fps, audio, part_max_s}` (`reason` says why it is unavailable). `keypad`: `{connected, detail, hub_ns}`. Health (Story 4.1): each device's `health` `{battery_pct, charging, free_bytes, thermal_state, audio_route, signing_expires_at, age_s, warnings: [codes]}` (raw values from its latest `health.report`, null = unknown), `hub_disk` `{path, free_bytes, need_bytes, age_s, error, warnings}`, `warnings` `[{code, device, message}]` in force, `session.remaining_s` |
 
 Session calls queue on one lock (they never interleave or fail for being busy), and the
 per-device commands inside a call run concurrently. A camera that ends its clip by itself
@@ -412,6 +416,44 @@ at `30/1`, about 47 Mbit/s at the encoder's default rate control.
 
 If Mutter answers `Session creation inhibited`, something (a locked screen, or another
 screen-sharing session) is blocking screen casts; unlock / stop sharing and try again.
+
+## Health and warnings (Story 4.1)
+
+Every camera sends raw `health.report` values (protocol 1.3): the iPhones battery, charging, free
+storage, thermal state, mic route and signing expiry; the local cameras only the free bytes of the
+hub disk they record to. The core alone judges them (AD-11), and only while a session is open
+(armed, recording, paused). Without a session the values are shown and nothing is warned.
+
+| Code | Device | When |
+| --- | --- | --- |
+| `STORAGE_LOW` | a camera | free bytes < its estimated bytes for the remaining planned time × `storage_margin` |
+| `STORAGE_LOW` | `hub` | the session disk's free bytes < every session camera's estimate, local cameras counted twice (staging copy + session copy) |
+| `BATTERY_LOW` | a camera | battery ≤ `battery_low_pct` and not charging |
+| `SIGNING_EXPIRING` | an iPhone | the app's provisioning profile expires before the planned end (unknown expiry: no warning) |
+
+The estimate is width × height × fps × `bits_per_pixel` (0.2: 4K30 ≈ 50 Mbit/s ≈ 0.4 GB a minute);
+the remaining time is `planned_duration_s` (from `create_session`, 4 h by default) minus the time
+since the session was created, pauses included. The checks run at create, at start, on every
+report, on a format change and every `check_interval_s` (when the hub also measures its own disk:
+the latest unfinished session's folder, else `default_session_dir`; an unmeasurable disk is logged
+and never warns). Warnings are edge-triggered: `health.warning {session_id, code, device, message}`
+once when one starts, `health.cleared` once when it stops holding (or when the session ends,
+`reason: "session ended"`). A changed mic route (both known) is `health.audio_route {from, to}`; a report that leaves a field
+out keeps its last value (explicit null = unknown); an offline camera is not judged (its warnings
+clear) but still counts toward the hub disk; a thermal state
+entering, moving within or leaving serious/critical is `health.thermal {from, to}`. Nothing is
+ever done automatically: heat is report-only, you pause from the keypad.
+
+```toml
+[health]                 # all optional, defaults shown
+battery_low_pct = 20
+bits_per_pixel = 0.2
+storage_margin = 1.1
+check_interval_s = 60
+```
+
+Try it: `uv run python tools/fake_node.py --health '{"battery_pct": 15, "charging": false, "free_bytes": 20000000000}'`,
+then `create_session` and look for `health.warning` in `get_events`.
 
 ## Hub-recorded cameras: USB webcam and IP camera
 

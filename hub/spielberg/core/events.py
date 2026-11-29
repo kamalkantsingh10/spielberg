@@ -39,6 +39,13 @@ FILE_SIZE_MISMATCH = "file.size_mismatch"
 COLLECT_RETRY = "collect.retry"
 PART_AFTER_COLLECTED = "part.after_collected"
 
+# Health (Story 4.1): edge-triggered, once when a warning starts and once when it clears.
+HEALTH_WARNING = "health.warning"  # {session_id, code, device, message}
+HEALTH_CLEARED = "health.cleared"  # {session_id, code, device, reason?} (reason: "session <state>" at its end)
+# The next two carry session_id only while a session is open.
+HEALTH_AUDIO_ROUTE = "health.audio_route"  # {node_id, label, from, to, session_id?}: both routes known
+HEALTH_THERMAL = "health.thermal"  # {node_id, label, from, to, session_id?}: entering/leaving serious|critical
+
 # Keypad (AD-2, AD-11): each button is its own type, keypad.<button> (primary, end, key2, key3,
 # knob_press, knob_left, knob_right), with the action taken or "ignored: <reason>".
 KEYPAD_PRESS_PREFIX = "keypad."

@@ -10,9 +10,11 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import shutil
 import signal
 from collections.abc import Iterator
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 import uvicorn
@@ -33,6 +35,7 @@ from .core.ports import Keypad, ScreenRecorder
 from .core.preview import FrameStore, PreviewLeases
 from .core.registry import DeviceRegistry
 from .core.session import SessionService
+from .core.session_state import State
 from .core.snapshots import SnapshotService
 
 log = logging.getLogger("spielberg.hub")
@@ -95,6 +98,17 @@ def _make_screen(config: HubConfig) -> tuple[ScreenRecorder | None, str]:
         return None, f"{type(exc).__name__}: {exc}"
 
 
+def _disk_free(path: str) -> tuple[int | None, str | None]:
+    """Free bytes of the filesystem holding `path` (its nearest existing parent), or None and why."""
+    p = Path(path).expanduser()
+    while not p.exists() and p != p.parent:
+        p = p.parent
+    try:
+        return shutil.disk_usage(p).free, None
+    except OSError as exc:
+        return None, f"{type(exc).__name__}: {exc}"
+
+
 @dataclass
 class Hub:
     config: HubConfig
@@ -132,6 +146,8 @@ class Hub:
             keypad_actions=self.config.keypad.actions,
             keypad_wait_s=self.config.command_timeout_s,
             stop_confirm_s=self.config.keypad.stop_confirm_s,
+            health=self.config.health.thresholds(),
+            local_cameras=[c.label for c in self.config.cameras],
         )
         if self.keypad is None:
             self.sessions.keypad["detail"] = keypad_detail
@@ -207,6 +223,7 @@ class Hub:
         keypad: asyncio.Task[None] | None = None
         usb_android: asyncio.Task[None] | None = None
         cams: asyncio.Task[None] | None = None
+        health: asyncio.Task[None] | None = None
         try:
             while not self.started:
                 done = [t for t in tasks if t.done()]
@@ -218,6 +235,8 @@ class Hub:
                 previews = asyncio.create_task(self.nodes.run_preview_leases(self.leases, self.clock),
                                                name="preview-leases")
                 previews.add_done_callback(_log_crash)
+                health = asyncio.create_task(self._health_loop(), name="health")
+                health.add_done_callback(_log_crash)
                 if self.keypad is not None:
                     keypad = asyncio.create_task(self._keypad_loop(), name="keypad")
                     keypad.add_done_callback(_log_crash)
@@ -236,7 +255,7 @@ class Hub:
             results = await asyncio.gather(*tasks, return_exceptions=True)
         finally:
             self.request_stop()
-            for t in (previews, usb_android, cams):
+            for t in (previews, health, usb_android, cams):
                 if t is not None:
                     t.cancel()
                     await asyncio.gather(t, return_exceptions=True)
@@ -254,6 +273,30 @@ class Hub:
         if failures or not self.started:
             raise SystemExit(1)
         log.info("hub stopped")
+
+    def _session_disk_path(self) -> str:
+        """The folder the hub writes sessions to now: the latest unfinished session's, else the default."""
+        s = self.sessions.session
+        if s is not None and s.state is not State.DONE:
+            return s.path
+        return str(self.config.default_session_dir)
+
+    async def check_hub_disk(self) -> None:
+        """Measure the session disk off the loop and hand the number to the core (which judges it)."""
+        path = self._session_disk_path()
+        free, error = await asyncio.to_thread(_disk_free, path)
+        if free is None:
+            log.warning("hub session disk not measurable", extra={"path": path, "error": error})
+        self.sessions.set_hub_disk(path, free, error)
+
+    async def _health_loop(self) -> None:
+        """Every [health] check_interval_s: the hub's own disk, then every threshold again."""
+        while True:
+            try:
+                await self.check_hub_disk()
+            except Exception:  # never stops the loop: the next round tries again
+                log.exception("health check failed")
+            await asyncio.sleep(self.config.health.check_interval_s)
 
     async def _local_cameras(self) -> None:
         """Cameras the hub records itself (hub.toml [[camera]]); each joins as a protocol node."""

@@ -1,0 +1,53 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://spielberg.local/protocol/messages/health.report.schema.json",
+  "title": "health.report (node -> hub)",
+  "description": "Raw health values of the node, sent after the handshake, every 30 s and when one changes (v1.3). Nodes never judge thresholds (AD-11): the hub core compares these with hub.toml and the session's remaining planned time. Every field is optional: a field left out keeps the value the hub last got, an explicit null means unknown or not applicable (a local camera has no battery).",
+  "allOf": [
+    {
+      "$ref": "envelope.schema.json"
+    }
+  ],
+  "type": "object",
+  "required": [
+    "v",
+    "type",
+    "id"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "v": true,
+    "type": {
+      "const": "health.report"
+    },
+    "id": true,
+    "battery_pct": {
+      "type": ["number", "null"],
+      "minimum": 0,
+      "maximum": 100,
+      "description": "Battery level in percent."
+    },
+    "charging": {
+      "type": ["boolean", "null"],
+      "description": "True while charging (or full on the charger)."
+    },
+    "free_bytes": {
+      "type": ["integer", "null"],
+      "minimum": 0,
+      "description": "Free bytes where this node writes its recordings (iOS: volumeAvailableCapacityForImportantUsage; local camera: the hub disk under its data folder)."
+    },
+    "thermal_state": {
+      "enum": ["nominal", "fair", "serious", "critical", null],
+      "description": "The OS thermal state (iOS ProcessInfo.thermalState). Report-only: the hub logs serious/critical, never acts on it."
+    },
+    "audio_route": {
+      "type": ["string", "null"],
+      "description": "Name of the current audio input port (e.g. the DJI mic receiver, or iPhone Microphone)."
+    },
+    "signing_expires_at": {
+      "type": ["string", "null"],
+      "minLength": 1,
+      "description": "ISO-8601 time with offset when the app's signing (iOS provisioning profile) expires; null if unknown."
+    }
+  }
+}

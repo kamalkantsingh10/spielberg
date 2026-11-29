@@ -141,6 +141,15 @@ hashing`, `· paused`). File events are sent only while linked; after a
 reconnect the hub asks again and the upload resumes from the committed bytes.
 The app never deletes a clip.
 
+Health: right after the handshake, every 30 s and whenever the battery, thermal
+state or audio route changes, the app sends `health.report` (protocol 1.3) with
+raw values only (`Health.swift`): battery level and charging (`UIDevice`, battery
+monitoring on), free storage (`volumeAvailableCapacityForImportantUsage`), the
+thermal state, the current audio input port name (e.g. the DJI receiver), and
+the signing expiry read from `embedded.mobileprovision` (`ExpirationDate`; null
+without a profile). The hub decides what is low or expiring; reports are not
+queued while the link is down (the next one after a reconnect is fresh).
+
 A rejection from the hub (an `error` frame) or a link failure shows in orange
 under the state, for example `UNSUPPORTED: ...`; a Keychain problem with the
 `node_id` shows in red (`identity not saved: <status>`). A dropped link never

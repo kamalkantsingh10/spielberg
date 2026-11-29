@@ -100,6 +100,10 @@ body.stale .view .rec .mono { color: var(--muted); text-decoration: line-through
 .bar { flex: 1; min-width: 120px; height: 8px; background: var(--panel-2); border-radius: 4px; overflow: hidden; }
 .bar > div { height: 100%; background: var(--accent); }
 .health span { color: var(--muted); }
+.health .badge { color: #000; margin-left: 6px; }
+.tile.warning { border-color: var(--warn); }
+.tile.recording.warning { border-color: var(--rec); box-shadow: 0 0 0 1px var(--rec), 0 0 0 3px var(--warn); }
+.warn-text { color: var(--warn); font-weight: 700; }
 
 .stop-modal {
   position: fixed; inset: 0; z-index: 10; background: rgba(0,0,0,.72);

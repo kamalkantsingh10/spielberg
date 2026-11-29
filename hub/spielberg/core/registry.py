@@ -21,13 +21,15 @@ from .events import EventLog
 from .ports import Clock
 
 SUPPORTED_MAJOR = 1
-# 1.1 added preview.start / preview.stop, 1.2 session.status. The hub accepts any 1.x from nodes.
-PROTOCOL_VERSION = f"{SUPPORTED_MAJOR}.2"
+# 1.1 added preview.start / preview.stop, 1.2 session.status, 1.3 health.report. The hub accepts
+# any 1.x from nodes.
+PROTOCOL_VERSION = f"{SUPPORTED_MAJOR}.3"
 
 ENVELOPE_KEYS = frozenset({"v", "type", "id"})
 
 # Node facts after the handshake, handed to the session core.
-NODE_EVENT_TYPES = frozenset({"part.started", "part.ended", "settings.changed", "file.complete", "file.failed"})
+NODE_EVENT_TYPES = frozenset({"part.started", "part.ended", "settings.changed", "file.complete", "file.failed",
+                              "health.report"})
 # Command answers. The adapter matches them to pending commands first; what's left is late.
 REPLY_TYPES = frozenset({"reply", "error"})
 
@@ -59,6 +61,9 @@ class Device:
     peer: str | None = None
     # Format, zoom and locks in effect, as far as the hub knows (configure replies, settings.changed).
     settings: CameraSettings = field(default_factory=CameraSettings)
+    # The latest health.report's raw values (core/health.py HEALTH_FIELDS) and when it arrived.
+    health: dict[str, Any] = field(default_factory=dict)
+    health_hub_ns: int | None = None
     # Identifies the live connection, so a stale socket closing can't mark a reconnected device offline.
     conn_token: int | None = field(default=None, repr=False)
 
@@ -73,6 +78,8 @@ class Device:
             "recording_state": copy.deepcopy(self.recording_state),
             "capabilities": copy.deepcopy(self.capabilities),
             "settings": self.settings.to_dict(),
+            "health": copy.deepcopy(self.health),
+            "health_hub_ns": self.health_hub_ns,
             "first_seen_hub_ns": self.first_seen_hub_ns,
             "last_connected_hub_ns": self.last_connected_hub_ns,
             "last_disconnected_hub_ns": self.last_disconnected_hub_ns,
@@ -101,7 +108,7 @@ class DeviceRegistry:
         self._node_disconnect_sinks: list[Callable[[Device], None]] = []
 
     def set_node_event_sink(self, sink: Callable[[Device, dict[str, Any]], None]) -> None:
-        """Where post-handshake node facts (part.started / part.ended / settings.changed / file.complete / file.failed) go: the session core."""
+        """Where post-handshake node facts (part.started / part.ended / settings.changed / file.complete / file.failed / health.report) go: the session core."""
         self._node_event_sink = sink
 
     def set_node_ready_sink(self, sink: Callable[[Device], None]) -> None:

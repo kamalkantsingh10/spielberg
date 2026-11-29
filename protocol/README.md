@@ -26,6 +26,7 @@ the same change as every implementation it affects.
 | `messages/collect.request.schema.json` | hub -> node: `{session_id, files:[{filename, start_hub_ns?}]}`; reply at once, then upload each file (`http.md`) |
 | `messages/file.complete.schema.json` | node -> hub: `{session_id, filename, bytes, sha256}` after a file's last chunk; the hub verifies, then the file is collected |
 | `messages/file.failed.schema.json` | node -> hub: `{session_id, filename, reason}`: missing on the phone, or the upload gave up |
+| `messages/health.report.schema.json` | node -> hub (1.3): raw `{battery_pct?, charging?, free_bytes?, thermal_state?, audio_route?, signing_expires_at?}`, all nullable; after the handshake, every 30 s and on change. The hub judges, the node never does |
 | `manifest.schema.json` | `manifest.json` in each session folder: session, devices by `node_id` (plus `screen`), state history, segments -> parts (named clips, with `collected`, `sha256`, `collected_wall`), markers, settings_changes, `user_hold` |
 | `errors.json` | The AD-10 error object `{code, message, device?}` and the list of codes |
 | `http.md` | HTTP routes for binaries (snapshots, preview frames, clip uploads) |
@@ -51,8 +52,8 @@ Message file names are `<type>.schema.json`.
 - Schemas are strict (`additionalProperties: false`). Hub and nodes ship together, and any new
   field or type needs a matching hub update: bump the minor version for additive changes, the
   major version for breaking ones.
-- Current version: **1.2** (1.1 added `preview.start` / `preview.stop`, 1.2 added
-  `session.status`). The hub stamps its own frames `1.2` and accepts any `1.x` from nodes; the iOS app still sends `1.0`, which is fine
+- Current version: **1.3** (1.1 added `preview.start` / `preview.stop`, 1.2 added
+  `session.status`, 1.3 added `health.report`). The hub stamps its own frames `1.3` and accepts any `1.x` from nodes; the iOS app sends `health.report` at `1.3` and its other frames at `1.0`, which is fine
   (a node that doesn't know a newer hub command answers it with an `error` or ignores it).
 - JSON fields are snake_case; types are dotted `noun.verb`; times are int64 `*_hub_ns` /
   `*_device_ns`.
@@ -63,7 +64,7 @@ After the handshake the hub sends commands on the same socket. The node answers 
 `reply {ok: true}` or `error {code, message}`, carrying the command's `id`. The hub waits
 `command_timeout_s` (hub.toml, default 10 s); no answer counts as `DEVICE_OFFLINE`, and a late
 answer is logged as `node.reply_unmatched`. Node events (`part.started`, `part.ended`,
-`settings.changed`, `file.complete`, `file.failed`) carry their own fresh `id`.
+`settings.changed`, `file.complete`, `file.failed`, `health.report`) carry their own fresh `id`.
 
 - `record.start` / `record.stop`: the node sends `part.started` (or `part.ended`) first, then
   the `reply`. A node that loses the link keeps recording (AD-13) and sends any part events it
@@ -161,6 +162,25 @@ failures (logged at debug). A node that doesn't know it may answer `error` or ig
 
 `session_id` is the hub's local `YYYYMMDD-HHMMSS`, with `-2`, `-3` ... when that folder already
 exists (a new session in the same second).
+
+### Health (`health.report`, 1.3)
+
+Every node sends `health.report` with its **raw** values right after the handshake, every 30 s,
+and (iOS) when the battery, thermal state or audio route changes. It is an event: no reply. Every
+field is optional and nullable: a field left out keeps the value the hub last got, an explicit
+null means unknown or not applicable (a local camera only reports `free_bytes`). Nodes never compare values with
+thresholds (AD-11): the hub core does, against hub.toml `[health]` and the session's remaining
+planned time, and logs `health.warning {code, device, message}` once when a warning starts and
+`health.cleared` once when it stops holding (codes `STORAGE_LOW`, `BATTERY_LOW`,
+`SIGNING_EXPIRING` from `errors.json`; the hub's own disk is device `hub`). A changed
+`audio_route` (both values known) is logged as `health.audio_route {from, to}`, a `thermal_state` entering or leaving
+serious/critical as `health.thermal {from, to}`; neither is acted on. A schema-invalid report gets
+`error UNSUPPORTED` and the socket is closed, like any bad frame.
+
+```json
+{"v":"1.3","type":"health.report","id":"e5","battery_pct":15,"charging":false,"free_bytes":21474836480,"thermal_state":"fair","audio_route":"DJI Mic","signing_expires_at":"2026-12-04T10:12:00+01:00"}
+{"v":"1.3","type":"health.report","id":"webcam-7","free_bytes":412316860416}
+```
 
 ### Collection (`collect.request`)
 

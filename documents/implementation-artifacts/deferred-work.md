@@ -42,3 +42,15 @@
 - source_spec: none (Epic 3, Android node, 2026-11-29)
   summary: The hub names every clip .mov; Android files are MP4 inside. Use per-platform extensions (CLIP_EXT in core/session.py) if an editor ever minds.
   evidence: ffprobe and editors read them fine; the name is cosmetic.
+- source_spec: `documents/implementation-artifacts/spec-4-1-health-status-and-warnings.md`
+  summary: Add a test for LocalCameraNode's health.report loop (sent after handshake, every 30 s, restarted after reconnect) with a fake Backend.
+  evidence: No test imports LocalCameraNode; a real-hub run on 2026-11-29 showed free_bytes from both local cameras, so it works today but is unguarded.
+- source_spec: `documents/implementation-artifacts/spec-4-1-health-status-and-warnings.md`
+  summary: Assert the monitor JSON carries hub.disk_warnings and per-device health.warnings while a warning holds.
+  evidence: test_monitor_integration.py only checks the empty state; dropping the key would silently hide the amber LOW badge (events and get_status still carry it).
+- source_spec: `documents/implementation-artifacts/spec-4-1-health-status-and-warnings.md`
+  summary: Check Health.swift on a real iPhone (battery/thermal/route values, embedded.mobileprovision ExpirationDate about 7 days after a free-Apple-ID install).
+  evidence: Compiled only; needs the app installed over USB (batched with the other Epic 4 phone steps).
+- source_spec: `documents/implementation-artifacts/spec-4-1-health-status-and-warnings.md`
+  summary: Measure the hub disk right at create_session for the new session's folder instead of reusing the last periodic reading (up to check_interval_s old).
+  evidence: A session folder on another filesystem is judged on the wrong disk for up to 60 s at create.

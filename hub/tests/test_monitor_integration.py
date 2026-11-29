@@ -118,7 +118,7 @@ def test_monitor_matrix(tmp_path: Path):
             [d] = data["devices"]
             assert (d["label"], d["model"], d["connected"]) == ("iphone17", "iPhone18,1", True)
             assert d["recording"] is None and d["upload"] is None
-            assert d["health"] == {"battery": None, "thermal": None, "free_storage": None}
+            assert d["health"]["battery_pct"] is None and d["health"]["warnings"] == []  # nothing reported yet
             await until(lambda: camera.preview_statuses.count(204) >= 2)
             [start] = [m for m in camera.received if m["type"] == "preview.start"][:1]
             assert (start["max_width"], start["fps"], start["ttl_s"]) == (480, 2, 10)

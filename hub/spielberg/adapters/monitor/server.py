@@ -127,6 +127,7 @@ class Monitor:
         """The page's JSON minus disk facts, plus the uploads and the folder to stat."""
         status = self.sessions.status()
         recording = {d["node_id"]: d["recording"] for d in status["devices"]}
+        health = {d["node_id"]: d["health"] for d in status["devices"]}
         s = self.sessions.session
         session = None
         if s is not None:
@@ -166,7 +167,8 @@ class Monitor:
                 "connected": d.connected,
                 "recording": rec,
                 "settings": d.settings.to_dict(),
-                "health": {"battery": None, "thermal": None, "free_storage": None},  # Epic 4
+                # Raw values, age_s and the warning codes in force (core/health.py judges).
+                "health": health.get(d.node_id),
                 "frame": frame.meta(now) if frame is not None else None,
                 "previewing": self.leases.is_leased(d.node_id),
                 "preview_error": self.leases.unavailable(d.node_id) if d.connected else None,
@@ -178,7 +180,9 @@ class Monitor:
             rec = {"clip": rec["clip"], "file": rec["file"],
                    "elapsed_s": round(max(0, now - start) / 1e9, 1) if start is not None else None}
         data = {
-            "hub": {"hub_ns": now, "watching": self.leases.watching(now), "keypad": status["keypad"]},
+            "hub": {"hub_ns": now, "watching": self.leases.watching(now), "keypad": status["keypad"],
+                    "disk_warnings": status["hub_disk"]["warnings"]},
+            "warnings": status["warnings"],
             "session": session,
             "devices": devices,
             # The keypad-only screen pseudo-device: a tile without a preview.

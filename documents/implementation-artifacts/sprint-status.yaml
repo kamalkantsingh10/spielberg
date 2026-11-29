@@ -29,7 +29,7 @@
 # - Dev moves story to 'review', then runs code-review (fresh context, different LLM recommended)
 # - Retrospective appends its action items to action_items; the status view surfaces open ones
 generated: 11-28-2026 00:36
-last_updated: 11-28-2026 15:03
+last_updated: 11-29-2026 17:03
 project: spielberg
 project_key: NOKEY
 tracking_system: file-system
@@ -60,17 +60,17 @@ development_status:
   3-5-a-four-phone-session-with-the-iphone-11-joining: in-progress  # iPhone 11 joins as iphone11
   epic-3-retrospective: optional
 
-  epic-4: backlog
-  4-1-health-status-and-warnings-before-anything-is-lost: backlog
+  epic-4: in-progress
+  4-1-health-status-and-warnings-before-anything-is-lost: review
   4-2-recording-survives-a-wi-fi-drop: backlog
   4-3-the-hub-recovers-from-a-restart-mid-session: backlog
   4-4-long-recordings-split-into-parts-safely: backlog
   4-5-uploads-resume-and-usb-copies-count: backlog
   epic-4-retrospective: optional
 
-  epic-5: backlog
+  epic-5: dropped  # Kamal 2026-11-29: not needed; the first real shoot is the rehearsal
   # 5-1-phones-keep-their-clocks-synced-to-the-hub: dropped (Kamal 2026-11-28: no clock sync)
   # 5-2-the-manifest-carries-frame-accurate-hub-times: dropped (Kamal 2026-11-28: no clock sync)
   # 5-3-prove-alignment-with-a-filmed-millisecond-clock: dropped (Kamal 2026-11-28: no clock sync)
-  5-4-full-length-rehearsal-i-build-spielberg-films: backlog
-  epic-5-retrospective: optional
+  # 5-4-full-length-rehearsal-i-build-spielberg-films: dropped (Kamal 2026-11-29: the first real shoot serves as the rehearsal)
+  # epic-5-retrospective: n/a (epic dropped)

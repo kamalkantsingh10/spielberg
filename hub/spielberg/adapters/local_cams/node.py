@@ -3,7 +3,7 @@
 Each local camera connects to the hub's own /node WebSocket on 127.0.0.1 and speaks protocol/
 exactly like a phone (hello, capabilities.report, camera.configure, record.start/stop with part
 events, snapshot.request, preview.start/stop, session.status, collect.request with resumable
-uploads). So the session core needs no special case: to the agent, `webcam` and `ipcam` are
+uploads, health.report with the free bytes of the hub disk it records to). So the session core needs no special case: to the agent, `webcam` and `ipcam` are
 cameras like `iphone17`.
 
 Clips are written under ~/.local/share/spielberg/local-cams/<label>/<session_id>/ and handed over
@@ -15,6 +15,7 @@ import asyncio
 import hashlib
 import json
 import logging
+import shutil
 import time
 import urllib.error
 import urllib.request
@@ -29,9 +30,10 @@ from .backends import Backend, IpCamBackend, NodeError
 
 log = logging.getLogger("spielberg.local_cams")
 
-V = "1.2"
+V = "1.3"
 APP_VERSION = "local-0.1.0"
 CHUNK = 8 * 1024 * 1024
+HEALTH_PERIOD_S = 30.0  # health.report: after the handshake, then this often
 DATA_DIR = Path("~/.local/share/spielberg/local-cams").expanduser()
 
 
@@ -130,6 +132,13 @@ class LocalCameraNode:
             await self._send(frame)
         if self._uploads:
             self._run_uploads()
+        health = asyncio.get_running_loop().create_task(self._health_loop())
+        try:
+            await self._serve(ws)
+        finally:
+            health.cancel()
+
+    async def _serve(self, ws: Any) -> None:
         async for raw in ws:
             msg = json.loads(raw)
             if msg.get("type") in ("reply", "error", "hello.ack"):
@@ -138,6 +147,19 @@ class LocalCameraNode:
             reply = await self._handle(msg)
             if reply is not None:
                 await self._send(reply)
+
+    async def _health_loop(self) -> None:
+        """Raw values only (AD-11): the hub judges. A local camera has no battery, heat or signing."""
+        while self._handshaken:
+            try:
+                free: int | None = (await asyncio.to_thread(shutil.disk_usage, self.dir)).free
+            except OSError:
+                free = None
+            try:
+                await self._send(self._msg("health.report", free_bytes=free))
+            except Exception:
+                return  # the link is down; the next handshake starts a new loop
+            await asyncio.sleep(HEALTH_PERIOD_S)
 
     async def _handle(self, m: dict[str, Any]) -> dict[str, Any] | None:
         mid = m.get("id")

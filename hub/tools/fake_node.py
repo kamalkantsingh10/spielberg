@@ -11,6 +11,7 @@
     uv run python tools/fake_node.py --bad-hash 1        # first upload reports a wrong sha256
     uv run python tools/fake_node.py --stop-upload-after 2   # first upload stops after 2 chunks
     uv run python tools/fake_node.py --missing           # every requested file is "missing on the phone"
+    uv run python tools/fake_node.py --health '{"battery_pct": 15, "charging": false}'   # health.report after the handshake
 
 After the handshake it answers camera.configure (format, zoom, locks; reply applied {...}),
 record.start and record.stop like a phone (part.started / part.ended, using the exact file name
@@ -301,6 +302,12 @@ class FakeCamera:
             return [_frame("reply", ok=True) | {"id": mid}]
         return []  # unknown frames are ignored, like the phone
 
+    @staticmethod
+    def health_report(**values: Any) -> dict[str, Any]:
+        """A health.report (v1.3) with these raw values (battery_pct, charging, free_bytes,
+        thermal_state, audio_route, signing_expires_at); the rest are left out (= unknown)."""
+        return _frame("health.report", **values) | {"v": "1.3"}
+
     def local_zoom(self, zoom: float) -> dict[str, Any]:
         """The settings.changed a phone sends after a zoom tap on its own screen."""
         self.zoom = zoom
@@ -450,6 +457,9 @@ async def run(args: argparse.Namespace, url: str) -> int:
             return 0 if (args.bad_major or args.bad_frame) else 1
         await ws.send(json.dumps(capabilities_report()))
         print("-> capabilities.report sent; registered with the hub")
+        if args.health is not None:
+            await ws.send(json.dumps(FakeCamera.health_report(**json.loads(args.health))))
+            print("-> health.report sent:", args.health)
         if args.once:
             return 0
         print("staying connected, answering commands; Ctrl-C to disconnect")
@@ -477,6 +487,8 @@ def main() -> None:
     p.add_argument("--bad-hash", type=int, default=0, metavar="N", help="the first N uploads report a wrong sha256")
     p.add_argument("--stop-upload-after", type=int, metavar="CHUNKS", help="the first upload stops after this many chunks")
     p.add_argument("--missing", action="store_true", help="every requested file is missing on the phone")
+    p.add_argument("--health", metavar="JSON", help='send health.report with these values after the handshake, '
+                   'e.g. \'{"battery_pct": 15, "charging": false, "free_bytes": 20000000000}\'')
     bad = p.add_mutually_exclusive_group()
     bad.add_argument("--bad-major", action="store_true", help="send hello with v 2.0")
     bad.add_argument("--bad-frame", action="store_true", help="send a non-JSON first frame")
