@@ -51,3 +51,19 @@ Label: from the model on first launch (`realme`, `samsung`, else the maker). Cha
 - Session: 1080p H.264 + AAC clip, collected over USB, SHA-256 verified by the hub.
 - Snapshots idle, recording, and after a 2x zoom mid-recording; the clip stayed continuous (10.2 s).
 - Pulling the tunnel (`adb reverse --remove-all`): the hub restored it and the phone rejoined.
+
+## Left plugged in at its spot (verified on the Realme, 2026-11-29)
+
+No one touches the phone; the hub keeps it going:
+
+| What happens | Result |
+|---|---|
+| App reinstalled (closes it) | hub restarted it within seconds; phone rejoined |
+| App force-stopped | hub restarted it within ~3 s; phone rejoined |
+| Phone asleep, hub restarted | hub woke the screen, opened the app over the lock screen; phone rejoined |
+| Replug left adb on "no permissions" | hub restarted adb (at most every 30 s) and re-created the reverse |
+
+The app keeps the screen on only while a hub is connected or a clip records, and lets it time out
+2 minutes after the hub goes away. One-time phone settings: screen lock None, "Stay awake" off,
+battery optimisation off for Spielberg. Use a short, good data cable: a long one gave USB
+`error -71` (the phone only charged).
