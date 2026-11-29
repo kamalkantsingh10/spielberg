@@ -111,6 +111,7 @@ class LocalCameraConfig:
     user: str = ""
     password: str = ""
     bitrate_kbps: int = 12000  # v4l2: H.264 encoder target
+    controls: tuple[str, ...] = ()  # v4l2: extra "name=value" controls applied on every start
 
 
 @dataclass(frozen=True)
@@ -203,7 +204,12 @@ def _cameras(data: object, path: Path) -> tuple[LocalCameraConfig, ...]:
         bitrate = c.get("bitrate_kbps", 12000)
         if isinstance(bitrate, bool) or not isinstance(bitrate, int) or not 500 <= bitrate <= 100000:
             raise ValueError(f"{where}: bitrate_kbps must be 500-100000")
-        out.append(LocalCameraConfig(kind=kind, label=label, bitrate_kbps=bitrate, **strings))
+        controls = c.get("controls", [])
+        if not isinstance(controls, list) or not all(
+            isinstance(x, str) and re.fullmatch(r"[a-z0-9_]+=-?\d+", x) for x in controls
+        ):
+            raise ValueError(f'{where}: controls must be a list like ["gain=85", "brightness=136"]')
+        out.append(LocalCameraConfig(kind=kind, label=label, bitrate_kbps=bitrate, controls=tuple(controls), **strings))
     if len({c.label for c in out}) != len(out):
         raise ValueError(f"{path}: camera labels must be unique")
     return tuple(out)

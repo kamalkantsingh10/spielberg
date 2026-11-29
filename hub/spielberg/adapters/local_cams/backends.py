@@ -120,6 +120,12 @@ class Source:
                 if pipeline.set_state(Gst.State.PLAYING) == Gst.StateChangeReturn.FAILURE:
                     raise RuntimeError("could not start")
                 bus = pipeline.get_bus()
+                if self.on_start:
+                    # Again once streaming: a UVC camera may reset controls (the C920 its manual
+                    # exposure) when the stream starts.
+                    pipeline.get_state(2 * Gst.SECOND)
+                    time.sleep(0.5)
+                    self.on_start()
                 self._rebuild.clear()
                 while not self._stop.is_set() and not self._rebuild.is_set():
                     msg = bus.timed_pop_filtered(500 * Gst.MSECOND, Gst.MessageType.ERROR | Gst.MessageType.EOS)
@@ -336,9 +342,10 @@ class WebcamBackend(Backend):
     FORMATS = [(1920, 1080), (1280, 720)]
     ZOOM_MAX = 5.0  # zoom_absolute 100..500 (digital)
 
-    def __init__(self, label: str, device: str, bitrate_kbps: int = 12000) -> None:
+    def __init__(self, label: str, device: str, bitrate_kbps: int = 12000, controls: tuple[str, ...] = ()) -> None:
         super().__init__()
         self.label = label
+        self.controls = controls  # from hub.toml, e.g. a fixed exposure
         self.match = device
         self.device: str | None = None
         self.size = self.FORMATS[0]
@@ -366,6 +373,10 @@ class WebcamBackend(Backend):
         self._ctl("power_line_frequency=1", "exposure_dynamic_framerate=0",
                   f"zoom_absolute={round(self.zoom * 100)}",
                   f"focus_automatic_continuous={0 if self.focus_locked else 1}")
+        # One call per control, in order: v4l2-ctl batches a single call in its own order, and an
+        # exposure value sent while auto exposure is still on is ignored.
+        for control in self.controls:
+            self._ctl(control)
 
     def _on_sample(self, sample: Gst.Sample) -> None:
         buf = sample.get_buffer()

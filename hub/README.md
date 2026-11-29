@@ -426,6 +426,10 @@ kind = "v4l2"          # USB webcam (MJPEG); recorded as H.264 on the GPU (VA-AP
 label = "webcam"
 device = "C920"        # /dev/videoN, or part of the V4L2 name
 # bitrate_kbps = 12000
+# Extra V4L2 controls, applied in order on every start (and again once streaming, since the C920
+# resets its manual exposure when the stream starts). Example: a fixed exposure for room lights.
+# The C920 streams only 7.8 / 15.6 / 31.2 ms (78 / 156 / 312); 156 is about a 180-degree shutter.
+# controls = ["auto_exposure=1", "exposure_time_absolute=156", "gain=65"]
 
 [[camera]]
 kind = "onvif"         # IP camera: RTSP H.265 recorded as is, zoom over ONVIF

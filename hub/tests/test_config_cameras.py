@@ -40,3 +40,10 @@ def test_no_cameras_by_default(tmp_path):
 def test_bad_cameras_rejected(tmp_path, body, msg):
     with pytest.raises(ValueError, match=msg):
         load_config(write(tmp_path, body))
+
+
+def test_webcam_controls(tmp_path):
+    c = load_config(write(tmp_path, '[[camera]]\nkind = "v4l2"\nlabel = "webcam"\ncontrols = ["auto_exposure=1", "gain=85"]\n'))
+    assert c.cameras[0].controls == ("auto_exposure=1", "gain=85")
+    with pytest.raises(ValueError, match="controls"):
+        load_config(write(tmp_path, '[[camera]]\nkind = "v4l2"\nlabel = "webcam"\ncontrols = ["gain; rm"]\n'))
