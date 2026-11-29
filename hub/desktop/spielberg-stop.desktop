@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Spielberg Stop
+Comment=Stop the Spielberg hub (phones keep recording; the hub picks them up again on the next start)
+Exec=sh -c 'systemctl --user stop spielberg-hub && notify-send -i media-playback-stop "Spielberg" "Hub stopped"'
+Icon=media-playback-stop
+Terminal=false
+Categories=AudioVideo;Video;

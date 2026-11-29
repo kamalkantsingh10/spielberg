@@ -700,6 +700,21 @@ journalctl --user -u spielberg-hub -f
 
 It starts with your graphical login (`After=graphical-session.target`) and restarts on failure.
 
+**Start/Stop buttons instead of autostart (Kamal's setup, 2026-11-29).** Two app launchers run
+the service on demand; the unit stays installed (`linked`) but not enabled, so nothing starts at
+login:
+
+```sh
+ln -sf "$PWD/desktop/spielberg-start.desktop" ~/.local/share/applications/
+ln -sf "$PWD/desktop/spielberg-stop.desktop" ~/.local/share/applications/
+systemctl --user disable spielberg-hub    # drops the unit link too: link it again
+ln -sf "$PWD/systemd/spielberg-hub.service" ~/.config/systemd/user/ && systemctl --user daemon-reload
+```
+
+"Spielberg Start" and "Spielberg Stop" then appear in the GNOME app grid (pin them to the dock);
+each shows a notification. Stopping the hub never stops a phone's recording: phones keep
+recording and are reconciled on the next start (Stories 4.2, 4.3).
+
 ## Open the node port in ufw
 
 Phones reach the hub on `node_port` (TCP) and find it via mDNS (UDP 5353). The MCP port stays

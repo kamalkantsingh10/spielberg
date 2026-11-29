@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Spielberg Start
+Comment=Start the Spielberg hub (cameras, MCP for the cameraman agent, monitor page)
+Exec=sh -c 'systemctl --user start spielberg-hub && notify-send -i camera-video "Spielberg" "Hub started: MCP on 127.0.0.1:8766, monitor on http://127.0.0.1:8767" || notify-send -i dialog-error "Spielberg" "Hub did not start: journalctl --user -u spielberg-hub"'
+Icon=camera-video
+Terminal=false
+Categories=AudioVideo;Video;
