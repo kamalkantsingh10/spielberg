@@ -75,7 +75,7 @@ space where the session folder lives. Each camera that ever connected gets a til
   session is armed, recording or paused, so every new clip after a resume is clearly the same shoot;
 - format (`3840×2160 · 25 fps · HEVC`), zoom (`2.5×`) and the AF-L / AE-L / AWB-L lock badges;
 - upload progress (files and bytes) while its clips are collecting;
-- health: battery % (⚡ while charging), free storage, and `heat serious|critical` only when hot
+- health: battery % (⚡ while charging), free storage, and heat (`normal`, `fair`, `serious`, `critical`)
   (hover for the report's age and the mic route), plus an amber badge per warning in force
   (`storage low`, `battery low`, `app expiring`). The tile border turns amber while a warning is
   in force or the heat is serious/critical. The header's

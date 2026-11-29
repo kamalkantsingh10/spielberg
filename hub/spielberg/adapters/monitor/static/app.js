@@ -168,12 +168,12 @@ function updateTile(t, d, session) {
 const HOT = new Set(["serious", "critical"]);
 const WARN_TEXT = { STORAGE_LOW: "storage low", BATTERY_LOW: "battery low", SIGNING_EXPIRING: "app expiring" };
 
-// Health line: battery % (⚡ charging), free GB, heat only when serious/critical; a badge per warning.
+// Health line: battery % (⚡ charging), free GB, heat state (nominal shown as normal); a badge per warning.
 function updateHealth(t, h) {
   const parts = [];
   if (h.battery_pct != null) parts.push(`battery ${Math.round(h.battery_pct)} %${h.charging ? " ⚡" : ""}`);
   if (h.free_bytes != null) parts.push(`${bytes(h.free_bytes)} free`);
-  if (HOT.has(h.thermal_state)) parts.push(`heat ${h.thermal_state}`);
+  if (h.thermal_state) parts.push(`heat ${h.thermal_state === "nominal" ? "normal" : h.thermal_state}`);
   const text = el("span", "mono", parts.length ? parts.join(" · ") : "—");
   if (h.age_s != null) text.title = `reported ${Math.round(h.age_s)} s ago` + (h.audio_route ? ` · mic ${h.audio_route}` : "");
   const badges = (h.warnings || []).map((c) => el("span", "badge", WARN_TEXT[c] || c));
