@@ -206,6 +206,7 @@ class Hub:
         previews: asyncio.Task[None] | None = None
         keypad: asyncio.Task[None] | None = None
         usb_android: asyncio.Task[None] | None = None
+        cams: asyncio.Task[None] | None = None
         try:
             while not self.started:
                 done = [t for t in tasks if t.done()]
@@ -220,6 +221,9 @@ class Hub:
                 if self.keypad is not None:
                     keypad = asyncio.create_task(self._keypad_loop(), name="keypad")
                     keypad.add_done_callback(_log_crash)
+                if self.hardware and self.config.cameras:
+                    cams = asyncio.create_task(self._local_cameras(), name="local-cameras")
+                    cams.add_done_callback(_log_crash)
                 if self.hardware:
                     from .adapters import android_usb
                     usb_android = asyncio.create_task(android_usb.run(self.config.node_port), name="android-usb")
@@ -232,7 +236,7 @@ class Hub:
             results = await asyncio.gather(*tasks, return_exceptions=True)
         finally:
             self.request_stop()
-            for t in (previews, usb_android):
+            for t in (previews, usb_android, cams):
                 if t is not None:
                     t.cancel()
                     await asyncio.gather(t, return_exceptions=True)
@@ -250,6 +254,26 @@ class Hub:
         if failures or not self.started:
             raise SystemExit(1)
         log.info("hub stopped")
+
+    async def _local_cameras(self) -> None:
+        """Cameras the hub records itself (hub.toml [[camera]]); each joins as a protocol node."""
+        try:
+            from .adapters.local_cams.backends import IpCamBackend, WebcamBackend
+            from .adapters.local_cams.node import run_camera
+        except Exception as exc:  # no PyGObject/GStreamer: the hub still runs, without them
+            log.warning("local cameras unavailable", extra={"error": f"{type(exc).__name__}: {exc}"})
+            return
+        tasks = []
+        for c in self.config.cameras:
+            backend = (WebcamBackend(c.label, c.device, c.bitrate_kbps) if c.kind == "v4l2"
+                       else IpCamBackend(c.label, c.host, c.user, c.password))
+            tasks.append(asyncio.create_task(run_camera(backend, self.config.node_port), name=f"camera-{c.label}"))
+        try:
+            await asyncio.gather(*tasks)
+        finally:
+            for t in tasks:
+                t.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
 
     async def _keypad_loop(self) -> None:
         """Feed every keypad press and connection change to the session core, in order. If the

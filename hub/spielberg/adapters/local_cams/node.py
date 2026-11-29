@@ -1,0 +1,308 @@
+"""A hub-local camera as a protocol node.
+
+Each local camera connects to the hub's own /node WebSocket on 127.0.0.1 and speaks protocol/
+exactly like a phone (hello, capabilities.report, camera.configure, record.start/stop with part
+events, snapshot.request, preview.start/stop, session.status, collect.request with resumable
+uploads). So the session core needs no special case: to the agent, `webcam` and `ipcam` are
+cameras like `iphone17`.
+
+Clips are written under ~/.local/share/spielberg/local-cams/<label>/<session_id>/ and handed over
+on collect.request through the normal HTTP upload (a local copy).
+"""
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import json
+import logging
+import time
+import urllib.error
+import urllib.request
+import uuid
+from collections import deque
+from pathlib import Path
+from typing import Any
+
+from websockets.asyncio.client import connect
+
+from .backends import Backend, IpCamBackend, NodeError
+
+log = logging.getLogger("spielberg.local_cams")
+
+V = "1.2"
+APP_VERSION = "local-0.1.0"
+CHUNK = 8 * 1024 * 1024
+DATA_DIR = Path("~/.local/share/spielberg/local-cams").expanduser()
+
+
+def _node_id(label: str) -> str:
+    path = DATA_DIR / label / "node_id"
+    try:
+        return path.read_text().strip()
+    except OSError:
+        node_id = str(uuid.uuid4())
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(node_id)
+        return node_id
+
+
+class LocalCameraNode:
+    def __init__(self, backend: Backend, port: int) -> None:
+        self.cam = backend
+        self.label = backend.label
+        self.port = port
+        self.base = f"http://127.0.0.1:{port}"
+        self.node_id = _node_id(self.label)
+        self.dir = DATA_DIR / self.label
+        self._ws: Any = None
+        self._ids = 0
+        self._handshaken = False
+        self._current: dict[str, Any] | None = None  # the clip recording now
+        self._outbox: deque[tuple[dict[str, Any], float]] = deque()
+        self._uploads: deque[tuple[str, str]] = deque()
+        self._upload_task: asyncio.Task[None] | None = None
+        self._preview_until = 0.0
+        self._preview_task: asyncio.Task[None] | None = None
+        self._bg: set[asyncio.Task[Any]] = set()
+
+    # --- plumbing ---------------------------------------------------------------------------
+
+    def _msg(self, type_: str, **fields: Any) -> dict[str, Any]:
+        self._ids += 1
+        return {"v": V, "type": type_, "id": f"{self.label}-{self._ids}", **fields}
+
+    async def _send(self, frame: dict[str, Any]) -> None:
+        if self._ws is not None:
+            await self._ws.send(json.dumps(frame))
+
+    async def _event(self, frame: dict[str, Any]) -> None:
+        """A node event: sent now, or kept with its time and sent with age_ms after a reconnect."""
+        if self._handshaken:
+            try:
+                await self._send(frame)
+                return
+            except Exception:
+                pass
+        self._outbox.append((frame, time.monotonic()))
+
+    def _spawn(self, coro: Any) -> None:
+        task = asyncio.get_running_loop().create_task(coro)
+        self._bg.add(task)
+        task.add_done_callback(self._bg.discard)
+
+    def _clip_path(self, session_id: str, filename: str) -> Path:
+        return self.dir / session_id / filename
+
+    # --- connection loop --------------------------------------------------------------------
+
+    async def run(self) -> None:
+        """Forever: connect to the hub, handshake, serve commands; reconnect on any drop."""
+        while True:
+            try:
+                async with connect(f"ws://127.0.0.1:{self.port}/node", ping_interval=5, max_size=2**22) as ws:
+                    self._ws = ws
+                    await self._session(ws)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                log.info("local camera link down; reconnecting", extra={"label": self.label, "error": repr(exc)[:200]})
+            finally:
+                self._ws = None
+                self._handshaken = False
+                self._preview_until = 0
+            await asyncio.sleep(2)
+
+    async def _session(self, ws: Any) -> None:
+        state: dict[str, Any] = {"recording": self.cam.recording}
+        if self._current:
+            state.update(session_id=self._current["session_id"], segment_index=self._current["segment_index"], part=1)
+        await self._send(self._msg("hello", node_id=self.node_id, label=self.label,
+                                   app_version=APP_VERSION, recording_state=state))
+        ack = json.loads(await ws.recv())
+        if ack.get("type") != "hello.ack":
+            raise RuntimeError(f"handshake refused: {ack}")
+        await self._send(self._msg("capabilities.report", **self.cam.capabilities()))
+        self._handshaken = True
+        log.info("local camera connected", extra={"label": self.label})
+        while self._outbox:
+            frame, at = self._outbox.popleft()
+            frame["age_ms"] = int((time.monotonic() - at) * 1000)
+            await self._send(frame)
+        if self._uploads:
+            self._run_uploads()
+        async for raw in ws:
+            msg = json.loads(raw)
+            if msg.get("type") in ("reply", "error", "hello.ack"):
+                continue
+            # Commands run one at a time, in order (like a phone's command queue).
+            reply = await self._handle(msg)
+            if reply is not None:
+                await self._send(reply)
+
+    async def _handle(self, m: dict[str, Any]) -> dict[str, Any] | None:
+        mid = m.get("id")
+        try:
+            t = m["type"]
+            if t == "camera.configure":
+                return self._ok(mid, applied=await self.cam.configure(m))
+            if t == "record.start":
+                return await self._record_start(m, mid)
+            if t == "record.stop":
+                return await self._record_stop(mid)
+            if t == "snapshot.request":
+                return self._snapshot(m, mid)
+            if t == "preview.start":
+                return self._preview_start(m, mid)
+            if t == "preview.stop":
+                self._preview_until = 0
+                return self._ok(mid)
+            if t == "session.status":
+                return self._ok(mid)
+            if t == "collect.request":
+                for f in m["files"]:
+                    item = (m["session_id"], f["filename"])
+                    if item not in self._uploads:
+                        self._uploads.append(item)
+                self._run_uploads()
+                return self._ok(mid)
+            raise NodeError("UNSUPPORTED", f"unknown command {t}")
+        except NodeError as e:
+            return {"v": V, "type": "error", "id": mid, "error": {"code": e.code, "message": str(e)}}
+        except Exception as e:
+            log.exception("local camera command failed", extra={"label": self.label})
+            return {"v": V, "type": "error", "id": mid,
+                    "error": {"code": "INVALID_STATE", "message": f"{type(e).__name__}: {e}"[:300]}}
+
+    def _ok(self, mid: Any, **extra: Any) -> dict[str, Any]:
+        return {"v": V, "type": "reply", "id": mid, "ok": True, **extra}
+
+    # --- recording --------------------------------------------------------------------------
+
+    async def _record_start(self, m: dict[str, Any], mid: Any) -> dict[str, Any]:
+        sid, seg, name = m["session_id"], m["segment_index"], m["filename"]
+        start_ns = await self.cam.start_recording(self._clip_path(sid, name))
+        self._current = {"session_id": sid, "segment_index": seg, "filename": name}
+        await self._event(self._msg("part.started", session_id=sid, segment_index=seg, part=1,
+                                    filename=name, start_device_ns=start_ns))
+        return self._ok(mid)
+
+    async def _record_stop(self, mid: Any) -> dict[str, Any]:
+        cur = self._current
+        end_ns, clean = await self.cam.stop_recording()
+        if cur is None:
+            return self._ok(mid)
+        self._current = None
+        path = self._clip_path(cur["session_id"], cur["filename"])
+        size = path.stat().st_size if path.exists() else 0
+        if not clean:
+            log.warning("clip did not finish cleanly", extra={"label": self.label, "file": cur["filename"]})
+        await self._event(self._msg("part.ended", session_id=cur["session_id"], segment_index=cur["segment_index"],
+                                    part=1, filename=cur["filename"], bytes=size, end_device_ns=end_ns))
+        if self._uploads:
+            self._run_uploads()
+        return self._ok(mid)
+
+    # --- snapshots and previews ---------------------------------------------------------------
+
+    def _put(self, path: str, body: bytes, ctype: str, headers: dict[str, str] | None = None) -> tuple[int, dict[str, str]]:
+        req = urllib.request.Request(self.base + path, data=body, method="PUT",
+                                     headers={"Content-Type": ctype, **(headers or {})})
+        try:
+            with urllib.request.urlopen(req, timeout=60) as r:
+                return r.status, dict(r.headers)
+        except urllib.error.HTTPError as e:
+            return e.code, dict(e.headers)
+
+    def _snapshot(self, m: dict[str, Any], mid: Any) -> dict[str, Any]:
+        jpeg = self.cam.jpeg(int(m.get("max_width", 640)), float(m.get("quality", 0.7)), 2_000_000)
+        if jpeg is None:
+            raise NodeError("INVALID_STATE", "camera not ready")
+        self._spawn(asyncio.to_thread(self._put, f"/snapshots/{m['request_id']}", jpeg, "image/jpeg"))
+        return self._ok(mid)
+
+    def _preview_start(self, m: dict[str, Any], mid: Any) -> dict[str, Any]:
+        self._preview_until = time.monotonic() + float(m["ttl_s"])
+        if self._preview_task is None or self._preview_task.done():
+            self._preview_task = asyncio.get_running_loop().create_task(
+                self._preview_loop(int(m["max_width"]), float(m["fps"])))
+        return self._ok(mid)
+
+    async def _preview_loop(self, max_width: int, fps: float) -> None:
+        period = max(0.1, 1.0 / fps)
+        while time.monotonic() < self._preview_until and self._handshaken:
+            jpeg = await asyncio.to_thread(self.cam.jpeg, max_width, 0.6, 300_000)
+            if jpeg is not None:
+                await asyncio.to_thread(self._put, f"/preview/{self.node_id}", jpeg, "image/jpeg")
+            await asyncio.sleep(period)
+
+    # --- collection -------------------------------------------------------------------------
+
+    def _run_uploads(self) -> None:
+        if self._upload_task is None or self._upload_task.done():
+            self._upload_task = asyncio.get_running_loop().create_task(self._upload_loop())
+
+    async def _upload_loop(self) -> None:
+        while self._uploads and self._handshaken:
+            if self.cam.recording:
+                return  # resumes after record.stop
+            sid, name = self._uploads[0]
+            path = self._clip_path(sid, name)
+            if not path.exists():
+                await self._event(self._msg("file.failed", session_id=sid, filename=name, reason="missing on this camera"))
+                self._uploads.popleft()
+                continue
+            try:
+                done = await asyncio.to_thread(self._upload, sid, name, path)
+            except Exception as exc:
+                log.warning("local upload failed", extra={"label": self.label, "file": name, "error": repr(exc)[:200]})
+                done = False
+            if not done:
+                await asyncio.sleep(2)
+                continue
+            sha = await asyncio.to_thread(_sha256, path)
+            await self._event(self._msg("file.complete", session_id=sid, filename=name,
+                                        bytes=path.stat().st_size, sha256=sha))
+            self._uploads.popleft()
+
+    def _upload(self, sid: str, name: str, path: Path) -> bool:
+        url = f"/sessions/{sid}/files/{name}"
+        req = urllib.request.Request(self.base + url, method="HEAD")
+        try:
+            with urllib.request.urlopen(req, timeout=30) as r:
+                committed = int(r.headers.get("X-Committed-Bytes", 0))
+        except urllib.error.HTTPError as e:
+            if e.code == 404:
+                raise RuntimeError(f"hub does not know {name}") from e
+            raise
+        total = path.stat().st_size
+        with path.open("rb") as f:
+            while committed < total:
+                if self.cam.recording:
+                    return False
+                f.seek(committed)
+                chunk = f.read(min(CHUNK, total - committed))
+                status, headers = self._put(url, chunk, "application/octet-stream",
+                                            {"Content-Range": f"bytes {committed}-{committed + len(chunk) - 1}/{total}"})
+                if status not in (204, 409):
+                    return False
+                committed = int(headers.get("X-Committed-Bytes", committed + len(chunk) if status == 204 else committed))
+        return True
+
+
+def _sha256(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for block in iter(lambda: f.read(1 << 20), b""):
+            h.update(block)
+    return h.hexdigest()
+
+
+async def run_camera(backend: Backend, port: int) -> None:
+    """Start the camera and keep its node connected to the hub until cancelled."""
+    backend.start()
+    try:
+        if isinstance(backend, IpCamBackend):
+            await backend.home()
+        await LocalCameraNode(backend, port).run()
+    finally:
+        await asyncio.to_thread(backend.close)

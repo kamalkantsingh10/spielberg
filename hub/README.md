@@ -413,6 +413,53 @@ at `30/1`, about 47 Mbit/s at the encoder's default rate control.
 If Mutter answers `Session creation inhibited`, something (a locked screen, or another
 screen-sharing session) is blocking screen casts; unlock / stop sharing and try again.
 
+## Hub-recorded cameras: USB webcam and IP camera
+
+Cameras plugged into (or networked to) the PC are recorded by the hub itself. Each one joins the
+hub as an ordinary camera node over 127.0.0.1 (`spielberg/adapters/local_cams/`), so to the agent
+`webcam` and `ipcam` are cameras like `iphone17`: listed, configured, recorded, snapshotted,
+previewed on the monitor and collected the same way. Configure them in `hub.toml`:
+
+```toml
+[[camera]]
+kind = "v4l2"          # USB webcam (MJPEG); recorded as H.264 on the GPU (VA-API)
+label = "webcam"
+device = "C920"        # /dev/videoN, or part of the V4L2 name
+# bitrate_kbps = 12000
+
+[[camera]]
+kind = "onvif"         # IP camera: RTSP H.265 recorded as is, zoom over ONVIF
+label = "ipcam"
+host = "192.168.118.40"
+user = "admin"
+password = "..."
+```
+
+- **Always-on source, per-clip writer.** Each camera keeps one GStreamer source running (frames
+  for snapshots and previews); a clip is a separate appsrc -> qtmux pipeline fed from it, with the
+  source's own timestamps rebased to 0. Start/stop never reopens the camera.
+- **Self-healing.** A source that errors or delivers no frame for 6 s is rebuilt every 3 s until it
+  works (webcam unplugged, IP camera rebooted, RTSP stall). A clip recording across the gap
+  continues when frames return. The webcam's 50 Hz anti-flicker, fixed 30 fps, zoom and focus lock
+  are re-applied on every (re)start.
+- **Crash-safe files.** qtmux keeps the index in 2 h of reserved space at the start of the file
+  and rewrites it every second, so a clip is playable even if the hub dies. Cost: about 8 MB of
+  padding per clip.
+- **IP camera zoom is timed.** This camera reports no zoom position and drops AbsoluteMove, so the
+  hub zooms fully out at start (1x, end stop) and moves for the fraction of the 5 s wide-to-tele
+  travel the log-zoom distance needs; 1x and 12x drive into the end stops, which re-zeroes the
+  estimate. Approximate in between.
+- Clips are kept under `~/.local/share/spielberg/local-cams/<label>/<session_id>/` and uploaded to
+  the session folder on collection (a local copy); the hub never deletes them.
+- Started from VS Code's snap terminal, GIO would load the snap's modules and GStreamer's RTSP
+  source dies with a glibc symbol error; `spielberg-hub` drops those snap variables at start.
+
+Robustness run (all operations through the MCP tools, many times):
+
+```
+uv run python tools/stress_cams.py                 # webcam + ipcam, 100 rounds
+```
+
 ## Run a shoot from the keypad (manual test)
 
 With the hub running (`env -u PYTHONPATH uv run spielberg-hub`), the iPhone connected, the pad

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import re
 import os
 import tomllib
 from dataclasses import dataclass, field
@@ -101,6 +102,18 @@ class ScreenConfig:
 
 
 @dataclass(frozen=True)
+class LocalCameraConfig:
+    """A camera the hub records itself ([[camera]] in hub.toml)."""
+    kind: str  # "v4l2" (USB webcam) or "onvif" (IP camera)
+    label: str
+    device: str = "C920"  # v4l2: /dev/videoN or part of the V4L2 name
+    host: str = ""  # onvif
+    user: str = ""
+    password: str = ""
+    bitrate_kbps: int = 12000  # v4l2: H.264 encoder target
+
+
+@dataclass(frozen=True)
 class HubConfig:
     node_port: int = 8765
     mcp_port: int = 8766
@@ -116,6 +129,7 @@ class HubConfig:
     path: Path | None = None
     keypad: KeypadConfig = field(default_factory=KeypadConfig)
     screen: ScreenConfig = field(default_factory=ScreenConfig)
+    cameras: tuple[LocalCameraConfig, ...] = ()
 
 
 def default_config_path() -> Path:
@@ -161,7 +175,38 @@ def load_config(path: Path | None = None) -> HubConfig:
         path=path,
         keypad=_keypad(data.get("keypad", {}), path),
         screen=_screen(data.get("screen", {}), path),
+        cameras=_cameras(data.get("camera", []), path),
     )
+
+
+LABEL_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
+
+
+def _cameras(data: object, path: Path) -> tuple[LocalCameraConfig, ...]:
+    if not isinstance(data, list):
+        raise ValueError(f"{path}: [[camera]] must be an array of tables")
+    out = []
+    for i, c in enumerate(data):
+        where = f"{path}: camera #{i + 1}"
+        if not isinstance(c, dict):
+            raise ValueError(f"{where} must be a table")
+        kind, label = c.get("kind"), c.get("label")
+        if kind not in ("v4l2", "onvif"):
+            raise ValueError(f'{where}: kind must be "v4l2" or "onvif"')
+        if not isinstance(label, str) or not LABEL_RE.match(label):
+            raise ValueError(f"{where}: label must match {LABEL_RE.pattern}")
+        if kind == "onvif" and not isinstance(c.get("host"), str):
+            raise ValueError(f"{where}: an onvif camera needs host")
+        strings = {k: c[k] for k in ("device", "host", "user", "password") if k in c}
+        if not all(isinstance(v, str) for v in strings.values()):
+            raise ValueError(f"{where}: device, host, user and password must be strings")
+        bitrate = c.get("bitrate_kbps", 12000)
+        if isinstance(bitrate, bool) or not isinstance(bitrate, int) or not 500 <= bitrate <= 100000:
+            raise ValueError(f"{where}: bitrate_kbps must be 500-100000")
+        out.append(LocalCameraConfig(kind=kind, label=label, bitrate_kbps=bitrate, **strings))
+    if len({c.label for c in out}) != len(out):
+        raise ValueError(f"{path}: camera labels must be unique")
+    return tuple(out)
 
 
 def _seconds(value: object, path: Path, name: str) -> float:
