@@ -72,7 +72,8 @@ Poll `get_events(since_seq)` every few seconds during a shoot. The events that m
 | `health.cleared` | That problem is gone | — |
 | `health.audio_route` | The phone's mic changed (e.g. the DJI mic disconnected) | Tell Kamal: the master audio may be lost. |
 | `health.thermal` | A phone is getting hot (serious or critical) | Suggest a pause. Heat is report-only. |
-| `node.disconnected` / `node.connected` | A camera's link dropped or came back. **Phones keep recording while offline**, and their clips arrive later. | Tell Kamal if a live camera stays away. |
+| `device.offline` | A camera you need (live, or waiting for a resume) lost its link: noticed within about 15 s, or sooner if it reconnects first. **Phones keep recording while offline.** | Tell Kamal if it stays away; its clip will still arrive. |
+| `node.reconciled` | A camera came back, and the hub brought it into line: `kept` (still recording the same shot), `restarted` (it starts its next clip), `stopped` (the session was paused or ended meanwhile, or you had stopped it), or `none`. `offline_s` says how long it was away. | Usually nothing; re-check with `get_snapshot` after a `restarted`. |
 | `session.paused` / `session.resumed` | Kamal used the keypad | Follow his lead. |
 | `hub.restarted` | The hub process restarted. The session carried on: phones kept recording, and `webcam`/`ipcam` were restarted as their next clip. | Re-check with `get_status`. Your old `since_seq` still works. |
 | `session.restarted` (with `gave_up: true`) | A camera couldn't be restarted after a restart or resume | Tell Kamal that camera is out. |

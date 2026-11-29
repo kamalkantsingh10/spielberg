@@ -25,6 +25,7 @@ On first start it writes `~/.config/spielberg/hub.toml` with the defaults:
 | `preview_client_window_s`, `preview_renew_s` | `5`, `3` | Optional (not in the generated file): how long after its last poll the monitor page counts as open, and how often `preview.start` is renewed |
 | `default_session_dir` | `~/Videos/spielberg` | Where keypad-started sessions go (and `create_session` without a folder) |
 | `command_timeout_s` | `10` | How long the hub waits for a phone to answer a command before `DEVICE_OFFLINE`; a keypad press waiting longer than this for a running agent call logs `keypad.waiting` |
+| `heartbeat_s`, `offline_after_s` | `5`, `15` | Phone link heartbeat (Story 4.2): the hub pings each phone every `heartbeat_s` and drops one that hasn't answered within `offline_after_s` (must be larger), so a phone that fell off Wi-Fi is offline within 15 s instead of hanging "connected". |
 | `snapshot_timeout_s` | `5` | How long `get_snapshot` waits for the phone's JPEG upload before `DEVICE_OFFLINE` "snapshot timed out" |
 | `auto_collect` | `true` | After `end_session`, collect every clip into the session folder by itself (`ended -> collecting -> done`); `false` waits for `collect_files` |
 
@@ -163,7 +164,7 @@ Lines: ▷ armed / ▶ started, resumed, restarted · ● clip start · ○ clip
 pause or end line when that stopped it) · ▣ screen on/off/recording/stopped · ⏸ paused ·
 ◆ marker · ⚙ settings (zoom, lens, locks, format; by agent, phone or hub) · ◎ snapshot ·
 ⚠ offline, stop requested, verify/upload failures · ✓ online · ↩ stop cancelled · ■ ended ·
-⬆ collecting / each file collected / done · ↻ hub restarted. It is generated from the session's events
+⬆ collecting / each file collected / done · ↻ hub restarted · ↺ camera back after a drop (what the hub did). It is generated from the session's events
 (`core/timeline.py`), so it never disagrees with them.
 
 Collection (Story 1.7, `protocol/http.md`): each phone uploads its clips with `HEAD` (committed
@@ -293,6 +294,8 @@ does (AD-2; the keypad always wins over the agent):
   (`shoot_iphone17_02.mov`) and what was left of a `duration_s` auto-stop, and the screen
   restarts if it is on. A camera whose stop failed at the pause may still be recording (AD-13):
   it is left alone, reported as `not_stopped` in `session.paused`, and not restarted. A camera
+  offline at the pause (Wi-Fi drop) is also `not_stopped`, but stays in the resume set: it gets
+  its `record.stop` when it reconnects (see "Wi-Fi drop"). A camera
   offline at the resume goes into `pending_restart` and is restarted when it reconnects while
   the session still records (event `session.restarted`).
 - **The phones see it too:** every connected phone gets `session.status {session_id, state,
@@ -455,6 +458,56 @@ check_interval_s = 60
 
 Try it: `uv run python tools/fake_node.py --health '{"battery_pct": 15, "charging": false, "free_bytes": 20000000000}'`,
 then `create_session` and look for `health.warning` in `get_events`.
+
+## Wi-Fi drop (Story 4.2)
+
+A phone that loses Wi-Fi keeps recording (AD-13) and queues its part events; the hub never stops
+a camera because its link dropped. What happens:
+
+- **Drop:** the heartbeat (`heartbeat_s` / `offline_after_s`, uvicorn's WebSocket ping) closes a
+  silent socket within `offline_after_s` (`offline_after_s` must be at least 2 x `heartbeat_s`):
+  `node.disconnected`, and when the camera matters to the open session (live, to be resumed,
+  pending a restart, or with an open part) `device.offline {code: DEVICE_OFFLINE, message,
+  device, node_id, session_id, state, live, last_part}` (`state`: the session's; `live`: whether
+  it is in the live set; `last_part`: its open part's file or null). It stays in the live set and
+  its part stays open. A socket that hasn't finished its handshake (`hello` and
+  `capabilities.report`) within 10 s is closed with `UNSUPPORTED` "no hello" / "no
+  capabilities.report" (a fixed constant, `HELLO_TIMEOUT_S` in `adapters/nodes/ws.py`, not a
+  hub.toml setting).
+- **Back:** on every reconnect the hub reconciles the camera from `hello.recording_state`
+  against each session it has something open in, and logs one `node.reconciled {node_id, label,
+  session_id, state, action, reason?, closed, recording_state, offline_s}` (`closed`: the files
+  whose open part it closed, end estimated; `offline_s`: seconds since the drop, absent on the
+  first handshake after a hub restart):
+
+| Session now | Camera reports | Hub does | `action` |
+| --- | --- | --- | --- |
+| `recording` | recording this session's current segment | nothing: the part stays open, queued `part.*` events land dated by `age_ms` (a `_p2` split stays live) | `kept` |
+| `recording`, camera live | not recording | closes the open part at the disconnect time (`part.ended estimated: true, reason: "reconnect"`), restarts it as its next clip (`session.restarted reason: reconnect`; a failed start is retried after 1, 2, 4 s, then `gave_up`) | `restarted` |
+| `recording`, resumed while it was away | recording the old (pre-pause) clip | `record.stop` for the old clip, then its next clip | `restarted` |
+| `paused` | still recording | `record.stop` (its part ends normally); it stays in `resume_live`, so the keypad resume restarts it | `stopped`, reason `paused` |
+| `ended` / `collecting` | still recording | `record.stop`, then collected as usual | `stopped`, reason `ended` |
+| `recording`, camera not live (e.g. its `stop_recording` failed while it was away) | recording this session's older clip | `record.stop` | `stopped`, reason `not live` |
+| any | not recording, but had an open part | closes it at the disconnect time | `none` (only logged when it closed a part) |
+| any | not live, nothing open | nothing (no event) | |
+
+A camera that comes back before the heartbeat noticed (a new handshake supersedes the half-open
+socket) counts as a drop at its last frame on the old socket: `device.offline`, then reconciled
+the same way. A keypad pause whose `record.stop` goes unanswered (`DEVICE_OFFLINE`, a half-open
+link) keeps the camera for the resume, like an offline one. The first handshake after a hub restart follows the 4.3
+rules below (the hub lost track, so it never stops a recording then). `timeline.txt` shows
+`⚠ iphone17 offline` and `↺ iphone17 back  still recording   (offline 42.0 s)`.
+
+Try it: `uv run python tools/fake_node.py --drop-after 20 --down 30` goes silent 20 s after each
+handshake and comes back 30 s later, still "recording". Robustness run (its own in-process hub,
+two fake phones, no hardware; it doesn't touch the service):
+
+```bash
+uv run python tools/stress_reconnect.py --rounds 20     # drop/reconnect across recording, paused, resumed, ended
+```
+
+Each cycle checks `device.offline`, exactly one `node.reconciled` with the action above and the
+`record.stop`s sent; at the end every clip must be collected and sha256-verified.
 
 ## Restart recovery (Story 4.3)
 

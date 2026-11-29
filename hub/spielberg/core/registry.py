@@ -58,6 +58,8 @@ class Device:
     first_seen_hub_ns: int
     last_connected_hub_ns: int
     last_disconnected_hub_ns: int | None = None
+    # Last frame the live connection delivered to the core (node events, late replies).
+    last_seen_hub_ns: int | None = None
     peer: str | None = None
     # Format, zoom and locks in effect, as far as the hub knows (configure replies, settings.changed).
     settings: CameraSettings = field(default_factory=CameraSettings)
@@ -120,7 +122,10 @@ class DeviceRegistry:
         self._node_ready_extra.append(sink)
 
     def add_node_disconnect_sink(self, sink: Callable[[Device], None]) -> None:
-        """Called when a device's live connection closes (not for a superseded socket)."""
+        """Called when a device's live connection closes, or when a new handshake supersedes a
+        socket the hub still thought was live (a phone back before the heartbeat noticed the
+        drop; then last_disconnected_hub_ns is its last frame). Not when a superseded socket
+        closes later."""
         self._node_disconnect_sinks.append(sink)
 
     def connected(self) -> list[Device]:
@@ -151,6 +156,13 @@ class DeviceRegistry:
         capabilities = {k: copy.deepcopy(v) for k, v in caps.items() if k not in ENVELOPE_KEYS}
         node_id = hello["node_id"]
         device = self._devices.get(node_id)
+        if device is not None and device.connected and device.conn_token not in (None, token):
+            # The old socket is dead but not closed yet: that link dropped, the session hears
+            # it before the new handshake is reconciled.
+            seen = [t for t in (device.last_seen_hub_ns, device.last_connected_hub_ns) if t is not None]
+            device.last_disconnected_hub_ns = max(seen) if seen else now
+            for sink in self._node_disconnect_sinks:
+                sink(device)
         if device is None:
             device = Device(
                 node_id=node_id,
@@ -210,6 +222,9 @@ class DeviceRegistry:
             assert device is not None
             for sink in self._node_disconnect_sinks:
                 sink(device)
+
+    def _seen(self, node_id: str) -> None:
+        self._devices[node_id].last_seen_hub_ns = self._clock.monotonic_ns()
 
     def _node_event(self, node_id: str, msg: dict[str, Any]) -> None:
         device = self._devices[node_id]
@@ -287,6 +302,7 @@ class NodeConnection:
             node_id = self.hello["node_id"]
             if not self._registry._owns(self._token, node_id):
                 raise HubError(INVALID_STATE, "superseded: a newer connection owns this node_id")
+            self._registry._seen(node_id)
             if mtype == "capabilities.report":
                 self._registry._register(self._token, self.peer, self.hello, msg)
                 return None

@@ -542,3 +542,22 @@ def test_first_seq_never_goes_back(tmp_path):
     assert b >= a + SEQ_GAP
     (tmp_path / "event-seq.json").write_text(json.dumps({"first_seq": 10**15}))  # clock stepped back
     assert next_first_seq(tmp_path) == 10**15 + SEQ_GAP
+
+
+def test_restart_camera_on_another_segment_of_the_session_is_kept(tmp_path):
+    iphone, webcam = FakeCamera("iphone17"), FakeCamera("webcam")
+    hub = recording_hub(tmp_path, iphone, webcam)
+    run(hub.svc.on_keypad(KeyPress("key2", hub.clock.monotonic_ns())))  # pause
+    run(hub.svc.on_keypad(KeyPress("key2", hub.clock.monotonic_ns())))  # resume: segment 2
+    hub2 = hub.restart()
+    s = hub2.svc.session
+    assert s.segment.index == 2 and NODE in s.pending_restart
+    iphone.recording["segment_index"] = 1  # it reports another segment of this session
+    before = len(iphone.received)
+    mark = hub2.events.last_seq
+    hub2.connect(NODE, iphone)
+    hub2.drain()
+    assert [m["type"] for m in iphone.received[before:] if m["type"] in ("record.stop", "record.start")] == []
+    [r] = [e.data for e in hub2.events.since(mark) if e.type == ev.NODE_RECONCILED]
+    assert r["action"] == "kept" and r["closed"] == ["shot_iphone17_02.mov"]
+    assert NODE in s.live and NODE not in s.pending_restart

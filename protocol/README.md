@@ -42,6 +42,12 @@ Message file names are `<type>.schema.json`.
   (TXT `v=1` = protocol major). JSON **text** frames only.
 - Handshake: node sends `hello`, hub answers `hello.ack` (same `id`), node sends
   `capabilities.report`. Only then is the device listed.
+- **Heartbeat (Story 4.2):** the hub sends WebSocket pings every `heartbeat_s` (hub.toml,
+  default 5 s) and closes a socket that hasn't answered within `offline_after_s` (default 15 s);
+  every WebSocket stack answers pings by itself, so nodes need nothing new. A socket that hasn't
+  sent both `hello` and `capabilities.report` within 10 s (fixed, not configurable) gets `error
+  {code: UNSUPPORTED}` "no hello" / "no capabilities.report" (`id` null) and is closed.
+  Nodes may ping too (the iOS app does, every 5 s).
 - The hub supports protocol major `1`. Any other major gets `error {code: UNSUPPORTED}` and the
   socket is closed.
 - A frame that isn't JSON, fails its schema, or arrives out of order gets
@@ -228,6 +234,32 @@ session; a split every `part_max_s` adds `_p2`, `_p3`, with `part` 2, 3). It wri
 into the session folder, so each part is `collected: true` as soon as it closes, with its size
 and no `sha256`; it is never in a `collect.request`. `clips.csv` lists it with camera `screen`.
 No wire message reaches the screen.
+
+## Wi-Fi drop (Story 4.2)
+
+Nothing on the wire changes. A node that loses the link keeps recording and queues its part
+events (AD-13); the hub logs `device.offline {code: DEVICE_OFFLINE}` when the heartbeat drops a
+camera the open session needs. On every reconnect the hub reconciles the camera from
+`hello.recording_state` and logs one `node.reconciled {action: kept|restarted|stopped|none,
+reason?, closed, offline_s?}` (`closed`: files whose open part the hub closed, end estimated;
+`offline_s`: seconds since the drop). `device.offline` carries the error shape plus `node_id`,
+`session_id`, `state` (the session's), `live` and `last_part`:
+
+- session `recording`, node recording its current segment: `kept`, no command; the queued
+  `part.*` events (with `age_ms`, also a `_p2` split) land in the same clip.
+- session `recording`, node live but not recording: its open part is closed at the disconnect
+  time (estimated) and it gets `record.start` with its next clip name: `restarted`. If it is
+  still recording an older clip of the session (resumed while it was away): `record.stop`, then
+  `record.start` of the next clip.
+- session `paused`, or `ended` / `collecting`, node still recording it: `record.stop`, reason
+  `paused` / `ended` (`stopped`); a paused one is restarted by the keypad resume, an ended one
+  is collected as usual.
+- session `recording`, node not live (its stop failed while away) but recording an older clip of
+  it: `record.stop`, reason `not live` (`stopped`).
+- node not recording but with an open part: the part is closed at the disconnect time (`none`;
+  logged only then). Not live and nothing open: no event.
+
+The link dropping never causes a `record.stop`; only the session's own state does.
 
 ## Hub restart (Story 4.3)
 

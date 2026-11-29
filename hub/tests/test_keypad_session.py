@@ -356,15 +356,26 @@ def test_pause_with_failed_stop_excludes_camera(kenv):
     svc, connect, press, _, events, _, link = kenv
     connect()
     press("primary")
-    link.cameras[NODE].silent.add("record.stop")
-    out = press("key2")  # pause: iphone17's stop times out
+    link.cameras[NODE].refuse.add("record.stop")
+    out = press("key2")  # pause: iphone17 refuses the stop while its link works
     assert out["not_stopped"] == ["iphone17"] and out["resume_live"] == []
-    paused = logged(events, out)
-    assert paused["not_stopped"] == ["iphone17"] and paused["results"][0]["error"]["code"] == "DEVICE_OFFLINE"
     starts = sum(1 for m in link.cameras[NODE].received if m["type"] == "record.start")
     out = press("key2")  # resume: no record.start to a camera that may still be recording
     assert out["live"] == []
     assert sum(1 for m in link.cameras[NODE].received if m["type"] == "record.start") == starts
+
+
+def test_pause_with_unanswered_stop_keeps_camera_for_the_resume(kenv):
+    """A stop that times out (DEVICE_OFFLINE: a half-open link, Story 4.2) counts as offline: the
+    camera stays in the resume set and gets its record.stop when it reconnects."""
+    svc, connect, press, _, events, _, link = kenv
+    connect()
+    press("primary")
+    link.cameras[NODE].silent.add("record.stop")
+    out = press("key2")
+    assert out["not_stopped"] == ["iphone17"] and out["resume_live"] == ["iphone17"]
+    paused = logged(events, out)
+    assert paused["not_stopped"] == ["iphone17"] and paused["results"][0]["error"]["code"] == "DEVICE_OFFLINE"
 
 
 def test_offline_at_resume_is_restarted_on_reconnect(kenv):

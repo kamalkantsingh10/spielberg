@@ -32,6 +32,11 @@ default_session_dir = "~/Videos/spielberg"
 # Seconds the hub waits for a phone to answer a command before reporting DEVICE_OFFLINE.
 command_timeout_s = 10
 
+# Phone link heartbeat: the hub pings every heartbeat_s and drops a phone that hasn't answered
+# within offline_after_s (logged as device.offline while it records). offline_after_s >= 2 x heartbeat_s.
+heartbeat_s = 5
+offline_after_s = 15
+
 # Seconds get_snapshot waits for a phone to upload its JPEG before reporting DEVICE_OFFLINE.
 snapshot_timeout_s = 5
 
@@ -143,6 +148,8 @@ class HubConfig:
     default_session_dir: Path = Path("~/Videos/spielberg").expanduser()
     command_timeout_s: float = 10.0
     snapshot_timeout_s: float = 5.0
+    heartbeat_s: float = 5.0
+    offline_after_s: float = 15.0
     auto_collect: bool = True
     path: Path | None = None
     keypad: KeypadConfig = field(default_factory=KeypadConfig)
@@ -177,6 +184,12 @@ def load_config(path: Path | None = None) -> HubConfig:
         raise ValueError(f"{path}: default_session_dir must be a string")
     timeout = _seconds(data.get("command_timeout_s", defaults.command_timeout_s), path, "command_timeout_s")
     snapshot_timeout = _seconds(data.get("snapshot_timeout_s", defaults.snapshot_timeout_s), path, "snapshot_timeout_s")
+    heartbeat = _seconds(data.get("heartbeat_s", defaults.heartbeat_s), path, "heartbeat_s")
+    offline_after = _seconds(data.get("offline_after_s", defaults.offline_after_s), path, "offline_after_s")
+    if offline_after < 2 * heartbeat:
+        # The pong timeout is offline_after_s - heartbeat_s; it must not be near zero.
+        raise ValueError(f"{path}: offline_after_s must be at least 2 x heartbeat_s "
+                         f"(got {offline_after:g} with heartbeat_s {heartbeat:g})")
     auto_collect = data.get("auto_collect", defaults.auto_collect)
     if not isinstance(auto_collect, bool):
         raise ValueError(f"{path}: auto_collect must be true or false")
@@ -190,6 +203,8 @@ def load_config(path: Path | None = None) -> HubConfig:
         default_session_dir=Path(session_dir).expanduser(),
         command_timeout_s=timeout,
         snapshot_timeout_s=snapshot_timeout,
+        heartbeat_s=heartbeat,
+        offline_after_s=offline_after,
         auto_collect=auto_collect,
         path=path,
         keypad=_keypad(data.get("keypad", {}), path),

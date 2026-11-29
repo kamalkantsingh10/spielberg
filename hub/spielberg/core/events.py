@@ -15,6 +15,18 @@ CAPABILITIES_RECEIVED = "capabilities.received"
 NODE_REPLY_UNMATCHED = "node.reply_unmatched"
 NODE_ORPHAN_RECORDING = "node.orphan_recording"
 NODE_LABEL_CONFLICT = "node.label_conflict"  # two connected nodes share a label (clip names would collide)
+# Wi-Fi drop (Story 4.2).
+# device.offline {code: DEVICE_OFFLINE, message, device, node_id, session_id, state (the session's),
+#   live (in the live set), last_part (its open part's file, or null)}: a camera that matters to the
+#   open session (live, to resume, pending restart, or with an open part) lost its link, or a new
+#   handshake superseded its dead socket.
+# node.reconciled {node_id, label, session_id, state, action, reason?, closed, recording_state,
+#   offline_s?}: once per reconnect and session, what the hub did. action: kept (left recording),
+#   restarted (next clip; reason = the restart reason), stopped (record.stop; reason paused | ended
+#   | "not live"), none (not recording; only logged when it closed a part). closed: files whose
+#   open part was closed, end estimated. offline_s: seconds since the drop (absent after a restart).
+DEVICE_OFFLINE_EVENT = "device.offline"
+NODE_RECONCILED = "node.reconciled"
 
 SESSION_CREATED = "session.created"
 SESSION_STATE = "session.state"

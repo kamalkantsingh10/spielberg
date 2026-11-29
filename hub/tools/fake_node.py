@@ -12,6 +12,7 @@
     uv run python tools/fake_node.py --stop-upload-after 2   # first upload stops after 2 chunks
     uv run python tools/fake_node.py --missing           # every requested file is "missing on the phone"
     uv run python tools/fake_node.py --health '{"battery_pct": 15, "charging": false}'   # health.report after the handshake
+    uv run python tools/fake_node.py --drop-after 20 --down 30   # Wi-Fi drop: go silent after 20 s, back 30 s later, repeat
 
 After the handshake it answers camera.configure (format, zoom, locks; reply applied {...}),
 record.start and record.stop like a phone (part.started / part.ended, using the exact file name
@@ -25,12 +26,18 @@ Each record.start creates a fake clip (random bytes, --clip-bytes) under that ex
 collect.request is answered with reply {ok}, then the files are uploaded one at a time like the
 phone: HEAD for the committed bytes, PUT chunks with Content-Range (--chunk-bytes), then
 file.complete {bytes, sha256}; file.failed if the file is missing. Uploads pause while recording.
+
+--drop-after S --down S (Story 4.2) imitates a phone losing Wi-Fi: S seconds after each handshake
+it stops reading the socket (no pongs, commands go unanswered), keeps "recording", and --down
+seconds later drops the socket and connects again with a hello whose recording_state says what it
+records. DroppingNode does the same step by step for tests and tools/stress_reconnect.py.
 """
 
 from __future__ import annotations
 
 import argparse
 import asyncio
+import contextlib
 import hashlib
 import json
 import os
@@ -413,6 +420,62 @@ async def serve_commands(ws: Any, camera: FakeCamera, http_base: str | None = No
             pusher.cancel()
 
 
+class DroppingNode:
+    """One fake phone whose link can drop silently and come back (Story 4.2). The camera, its
+    files and what it records survive every drop, like the phone's (AD-13)."""
+
+    def __init__(self, url: str, camera: FakeCamera, node_id: str = DEFAULT_NODE_ID) -> None:
+        self.url, self.camera, self.node_id = url, camera, node_id
+        self.ws: Any = None
+        self._task: asyncio.Task[None] | None = None
+        self.connects = 0
+
+    async def connect(self) -> None:
+        """Handshake (hello carries recording_state), then answer commands in the background."""
+        # No client keepalive: only the hub's heartbeat decides when the link is dead.
+        self.ws = await connect(self.url, ping_interval=None)
+        h = hello(self.node_id, self.camera.label)
+        h["recording_state"] = self.camera.recording_state()
+        await self.ws.send(json.dumps(h))
+        reply = json.loads(await self.ws.recv())
+        if reply.get("type") != "hello.ack":
+            raise RuntimeError(f"handshake refused: {reply}")
+        await self.ws.send(json.dumps(capabilities_report()))
+        self.connects += 1
+        self._task = asyncio.create_task(serve_commands(self.ws, self.camera, node_id=self.node_id))
+
+    def drop(self) -> None:
+        """Wi-Fi gone: stop reading (no pongs, no commands seen); the socket stays half-open."""
+        self.ws.transport.pause_reading()
+
+    async def close(self) -> None:
+        """The dead socket finally goes away on the phone (no closing handshake)."""
+        if self.ws is not None:
+            self.ws.transport.abort()
+        if self._task is not None:
+            with contextlib.suppress(Exception, asyncio.CancelledError):
+                await asyncio.wait_for(self._task, 2)
+        self.ws, self._task = None, None
+
+    async def reconnect(self) -> None:
+        await self.close()
+        await self.connect()
+
+
+async def run_dropping(args: argparse.Namespace, url: str) -> int:
+    camera = FakeCamera(args.label, clip_bytes=args.clip_bytes, chunk_bytes=args.chunk_bytes)
+    node = DroppingNode(url, camera, args.node_id)
+    await node.connect()
+    while True:
+        print(f"connected (#{node.connects}), recording_state {camera.recording_state()}; "
+              f"dropping in {args.drop_after:g} s")
+        await asyncio.sleep(args.drop_after)
+        node.drop()
+        print(f"link dropped (silent); back in {args.down:g} s")
+        await asyncio.sleep(args.down)
+        await node.reconnect()
+
+
 def discover_url(timeout: float = 5.0) -> str:
     from zeroconf import ServiceBrowser, ServiceStateChange, Zeroconf
 
@@ -489,6 +552,8 @@ def main() -> None:
     p.add_argument("--missing", action="store_true", help="every requested file is missing on the phone")
     p.add_argument("--health", metavar="JSON", help='send health.report with these values after the handshake, '
                    'e.g. \'{"battery_pct": 15, "charging": false, "free_bytes": 20000000000}\'')
+    p.add_argument("--drop-after", type=float, metavar="S", help="go silent S s after each handshake (Wi-Fi drop)")
+    p.add_argument("--down", type=float, default=30.0, metavar="S", help="with --drop-after: reconnect after S s")
     bad = p.add_mutually_exclusive_group()
     bad.add_argument("--bad-major", action="store_true", help="send hello with v 2.0")
     bad.add_argument("--bad-frame", action="store_true", help="send a non-JSON first frame")
@@ -496,7 +561,7 @@ def main() -> None:
     # Discover before starting asyncio: sync Zeroconf would attach to (and stall on) a running loop.
     url = discover_url() if args.discover else args.url
     try:
-        sys.exit(asyncio.run(run(args, url)))
+        sys.exit(asyncio.run(run_dropping(args, url) if args.drop_after is not None else run(args, url)))
     except KeyboardInterrupt:
         print("disconnected")
 

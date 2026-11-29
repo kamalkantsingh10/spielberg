@@ -36,6 +36,9 @@ log = logging.getLogger("spielberg.nodes")
 # WebSocket close codes: 1002 protocol error, 1003 unsupported data.
 CLOSE_PROTOCOL_ERROR = 1002
 DEFAULT_COMMAND_TIMEOUT_S = 10.0
+# A socket that hasn't finished its handshake (hello + capabilities.report) by then is closed
+# (UNSUPPORTED "no hello" / "no capabilities.report").
+HELLO_TIMEOUT_S = 10.0
 # An over-size snapshot upload is read and discarded up to this much, then the connection drops.
 DRAIN_LIMIT = 16 * 1024 * 1024
 # Largest clip-upload chunk the hub accepts in one PUT (the iOS node sends 8 MiB).
@@ -70,6 +73,7 @@ class NodeEndpoint:
         self.registry = registry
         self.schemas = schemas
         self.command_timeout_s = command_timeout_s
+        self.hello_timeout_s = HELLO_TIMEOUT_S
         self._links: dict[str, _Link] = {}
         self._pending: dict[str, _Pending] = {}
         self.snapshots: SnapshotService | None = None  # set by the composition root
@@ -367,9 +371,26 @@ class NodeEndpoint:
         lock = asyncio.Lock()
         log.info("node socket opened", extra={"peer": peer})
         reason = "socket closed"
+        # The whole handshake (hello and capabilities.report) must arrive within hello_timeout_s.
+        handshake_deadline = asyncio.get_running_loop().time() + self.hello_timeout_s
         try:
             while True:
-                raw = await ws.receive()
+                if conn.phase is not Phase.READY:
+                    try:
+                        left = max(0.0, handshake_deadline - asyncio.get_running_loop().time())
+                        raw = await asyncio.wait_for(ws.receive(), left)
+                    except TimeoutError:
+                        missing = "hello" if conn.phase is Phase.AWAIT_HELLO else "capabilities.report"
+                        err = HubError(UNSUPPORTED, f"no {missing} within {self.hello_timeout_s:g} s")
+                        conn.reject(err)
+                        log.warning("node rejected", extra={"peer": peer, "code": err.code, "reason": err.message})
+                        with contextlib.suppress(WebSocketDisconnect, RuntimeError, OSError):
+                            await self._send(ws, self._error(None, err), lock)
+                            await ws.close(code=CLOSE_PROTOCOL_ERROR, reason=err.code)
+                        reason = f"rejected: no {missing}"
+                        break
+                else:
+                    raw = await ws.receive()
                 if raw["type"] == "websocket.disconnect":
                     reason = f"socket closed (code {raw.get('code')})"
                     break

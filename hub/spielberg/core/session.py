@@ -90,6 +90,10 @@ AUTO_STOP_RETRY_MAX_S = 5.0
 AUTO_RETRY_DELAYS_S = (10.0, 30.0, 60.0)
 # A camera back from a hub restart whose record.start fails is tried again after these delays.
 RESTART_RETRY_S = (1.0, 2.0, 4.0)
+# Why a camera offline at a keypad resume is restarted when it is back.
+RESUME_RESTART = "reconnect after resume"
+# Restart reasons whose failed record.start is retried (a camera just back may need a moment).
+RETRIED_RESTARTS = frozenset({"hub_restart", "reconnect", RESUME_RESTART})
 # Suffixes tried when <session_id>/ already exists (create right after a cancel, same second).
 MAX_SESSION_ID_SUFFIX = 99
 T = TypeVar("T")
@@ -408,6 +412,12 @@ class SessionService:
         self._timer_session: dict[str, str] = {}
         # node_ids with a record.start in flight: their part.started is expected, not stray.
         self._starting: set[str] = set()
+        # node_id -> hub_ns its live link closed (Story 4.2), until it reconnects: the estimated
+        # end of a part it no longer records when it is back.
+        self._offline_since: dict[str, int] = {}
+        # node_ids that finished a handshake with this hub process: a first one after a hub
+        # restart follows the 4.3 rules (the hub lost track, so it never stops a recording).
+        self._seen: set[str] = set()
         self._tasks: set[asyncio.Future[None]] = set()  # file verifications in flight
         # The last session.status broadcast (session_id, state, user_hold); see _publish_status.
         self._last_status: tuple[str | None, str, bool] | None = None
@@ -916,7 +926,14 @@ class SessionService:
                 deadline, name, duration_s = info
                 s.resume_auto_stop[nid] = (max(0.0, (deadline - now) / 1e9), name, duration_s)
         (results, not_stopped), _ = await asyncio.gather(self._stop_live(s, "pause"), self._screen_stop(s, "pause"))
+        unanswered = {r["device"] for r in results if r.get("error", {}).get("code") == DEVICE_OFFLINE}
         for nid in not_stopped:
+            d = self._registry.get(nid)
+            if d is None or not d.connected or s.devices[nid].label in unanswered:
+                # Offline (Wi-Fi drop, or a half-open link the heartbeat hasn't closed yet): it is
+                # probably still recording. It gets its record.stop when it reconnects
+                # (_reconcile) and is still restarted by the resume.
+                continue
             remembered.pop(nid, None)
             s.resume_auto_stop.pop(nid, None)
         s.resume_live = remembered
@@ -979,24 +996,34 @@ class SessionService:
                         or d is None or not d.connected):
                     return
                 name = s.pending_restart.pop(nid)
-                reason = s.restart_reasons.pop(nid, "reconnect after resume")
+                reason = s.restart_reasons.pop(nid, RESUME_RESTART)
                 if nid in s.live:  # live through a hub restart, but it isn't recording now
                     self._set_live(s, d, False, reason)
+                results: list[dict[str, Any]] | None = None
+                rs = d.recording_state
+                if rs.get("recording") and rs.get("session_id") == s.session_id:
+                    # Back still recording an older clip of this session (resumed while it was
+                    # away): that clip ends first (its part.ended closes the part), then the next.
+                    # A successful stop marks it not recording (_command), so a retry won't resend it.
+                    stop = await self._command(d, "record.stop", {"session_id": s.session_id})
+                    if not stop.get("ok"):
+                        results = [stop]  # still pending: retried below like a failed start
                 due = self._auto_stop_due.get(nid)
-                if due is not None and due[0] <= self._clock.monotonic_ns():
+                if results is None and due is not None and due[0] <= self._clock.monotonic_ns():
                     # Its clip's auto-stop came due while it was away: it is done, not restarted.
                     self._cancel_auto_stop(nid)
                     self._save(s)
                     return
-                results = await self._start_devices(s, [(d.label, d, name)])
-                self._restore_auto_stops(s)
+                if results is None:
+                    results = await self._start_devices(s, [(d.label, d, name)])
+                    self._restore_auto_stops(s)
                 if results[0].get("ok") and due is not None:
                     # The new clip stops at the original deadline (_auto_stop may have dropped the
                     # timer while the camera was out of the live set).
                     left = max(0.0, (due[0] - self._clock.monotonic_ns()) / 1e9)
                     self._schedule_auto_stop(s, nid, left, due[1], due[2])
                 retry_in = None
-                if (not results[0].get("ok") and reason == "hub_restart" and attempt <= len(RESTART_RETRY_S)
+                if (not results[0].get("ok") and reason in RETRIED_RESTARTS and attempt <= len(RESTART_RETRY_S)
                         and d.connected and self._scheduler is not None):
                     # A camera just back from a hub restart may not have its picture yet: try
                     # again a few times before leaving it out of the live set.
@@ -1004,7 +1031,7 @@ class SessionService:
                     s.pending_restart[nid], s.restart_reasons[nid] = name, reason
                     self._scheduler.call_later(retry_in, lambda: go(attempt + 1))
                 extra: dict[str, Any] = {"retry_in_s": retry_in} if retry_in is not None else {}
-                if retry_in is None and not results[0].get("ok") and reason == "hub_restart" and attempt > 1:
+                if retry_in is None and not results[0].get("ok") and reason in RETRIED_RESTARTS and attempt > 1:
                     extra["gave_up"] = True
                 self._events.append(ev.SESSION_RESTARTED, session_id=s.session_id, label=d.label, results=results,
                                     reason=reason, **extra)
@@ -1498,7 +1525,20 @@ class SessionService:
         self.check_health()
 
     def _on_node_disconnect(self, device: Device) -> None:
-        """A camera went offline: its timeline line, and its warnings clear (it is no longer judged)."""
+        """A camera went offline: its timeline line, and its warnings clear (it is no longer judged).
+        One that matters to the open session (live, to be resumed, or with an open part) is
+        logged as device.offline; it stays in the live set and its part stays open (AD-13)."""
+        nid = device.node_id
+        now = device.last_disconnected_hub_ns or self._clock.monotonic_ns()
+        self._offline_since[nid] = now
+        s = self.session
+        if s is not None and s.state in OPEN_STATES:
+            open_parts = [p for p in s.parts if p.open and p.node_id == nid]
+            if nid in s.live or nid in s.resume_live or nid in s.pending_restart or open_parts:
+                err = HubError(DEVICE_OFFLINE, f"{device.label} lost its link", device=device.label).to_dict()
+                self._events.append(ev.DEVICE_OFFLINE_EVENT, **err, node_id=nid, session_id=s.session_id,
+                                    state=s.state.value, live=nid in s.live,
+                                    last_part=open_parts[-1].filename if open_parts else None)
         self._refresh_timelines(device)
         self.check_health()
 
@@ -1793,46 +1833,98 @@ class SessionService:
         elif self._auto_collect:
             self._transition(s, Trigger.COLLECT, "hub")
 
-    def _reconcile_restored(self, device: Device) -> None:
-        """A camera that had an open part when the hub restarted is back. Still recording that
-        session and segment: the part stays open. Otherwise the part is closed now (end
-        estimated); a live camera is then restarted by _restart_on_reconnect, if the session
-        records."""
+    def _reconcile(self, device: Device) -> None:
+        """Every reconnect (Story 4.2; also after a hub restart, Story 4.3): bring the camera into
+        line with each session it has something open in, from its hello.recording_state, and log
+        one node.reconciled per such session. The link dropping never stops a camera: only the
+        session's own state (paused, ended) does."""
         nid, rs = device.node_id, device.recording_state
-        for s in self.sessions.values():
-            same_session = bool(rs.get("recording")) and rs.get("session_id") == s.session_id
-            # Reloaded with an open part, or recording a reloaded session without one (killed
-            # between a split's part.ended and its next part.started).
-            if s.restored_open.pop(nid, None) is None and not (same_session and s.timeline_anchor is not None):
-                continue
+        offline_at = self._offline_since.pop(nid, None)
+        after_restart = nid not in self._seen
+        self._seen.add(nid)
+        for s in list(self.sessions.values()):
+            restored = s.restored_open.pop(nid, None) is not None
+            same = bool(rs.get("recording")) and rs.get("session_id") == s.session_id
+            current = s is self.session and s.state in OPEN_STATES
             open_parts = [p for p in s.parts if p.open and p.node_id == nid]
-            if same_session:
-                # Still recording this session (maybe a split the hub hasn't heard of yet, e.g.
-                # killed between a part.ended and the next part.started): no record.start.
-                s.pending_restart.pop(nid, None)
-                s.restart_reasons.pop(nid, None)
-                if s.state is State.RECORDING and s is self.session and nid not in s.live:
-                    self._set_live(s, device, True, "hub_restart")
+            tracked = current and (nid in s.live or nid in s.pending_restart)
+            if not (restored or same or open_parts or tracked):
+                continue
+            action, reason, closed = self._reconcile_one(s, device, same, after_restart or restored, offline_at,
+                                                         open_parts)
+            if action != "none" or closed:
+                extra: dict[str, Any] = {"reason": reason} if reason else {}
+                if offline_at is not None:
+                    extra["offline_s"] = round((self._clock.monotonic_ns() - offline_at) / 1e9, 3)
+                self._events.append(ev.NODE_RECONCILED, node_id=nid, label=device.label, session_id=s.session_id,
+                                    state=s.state.value, action=action, closed=closed,
+                                    recording_state=copy.deepcopy(rs), **extra)
+            self._save(s)
+
+    def _reconcile_one(self, s: Session, device: Device, same: bool, restored: bool, offline_at: int | None,
+                       open_parts: list[Part]) -> tuple[str, str | None, list[str]]:
+        """(action, reason, closed files) for one session. See the 4.2 spec's matrix:
+        - recording, back recording its current segment: kept (part open, queued events land);
+        - recording, live but back not recording (or on an older clip): restarted as its next clip;
+        - paused / ended while away, back still recording it: record.stop, its part ends normally;
+        - otherwise an open part is closed, end estimated at the disconnect (or now)."""
+        nid, rs = device.node_id, device.recording_state
+        why = "hub_restart" if restored else "reconnect"
+        end_ns = offline_at if offline_at is not None else self._clock.monotonic_ns()
+        seg_now = s.segment.index if s.segment is not None else None
+        if same and (restored or (s is self.session and s.state is State.RECORDING
+                                  and rs.get("segment_index") == seg_now)):
+            # Recording its current segment, or first contact after a hub restart (the hub lost
+            # track, the camera did not: never stopped for that, 4.3). Only parts of other
+            # segments are closed.
+            s.pending_restart.pop(nid, None)
+            s.restart_reasons.pop(nid, None)
+            if s is self.session and s.state is State.RECORDING:
+                if nid not in s.live:
+                    self._set_live(s, device, True, why)
                 due = self._auto_stop_due.get(nid)
                 if due is not None and nid not in self._timers and self._scheduler is not None:
                     # Its auto-stop waited for it (or came due meanwhile): armed again.
                     left = max(0.0, (due[0] - self._clock.monotonic_ns()) / 1e9)
                     self._schedule_auto_stop(s, nid, left, due[1], due[2])
-                open_parts = [p for p in open_parts if _segment_of(s, p) != rs.get("segment_index")]
-                if not open_parts:
-                    self._save(s)
-                    continue
-            now = self._clock.monotonic_ns()
-            wall = self._wall.local_now().isoformat(timespec="milliseconds")
-            for p in open_parts:
-                p.end_hub_ns, p.end_wall = now, wall
-                self._events.append(ev.PART_ENDED, node_id=nid, label=p.label, name=p.name,
-                                    session_id=s.session_id, segment_index=_segment_of(s, p), part=p.part,
-                                    filename=p.filename, end_hub_ns=now, estimated=True, reason="hub_restart")
-            if nid in s.live and nid not in s.pending_restart and not same_session:
-                self._cancel_auto_stop(nid)
-                self._set_live(s, device, False, "hub_restart")
-            self._save(s)
+            stale = [p for p in open_parts if _segment_of(s, p) != rs.get("segment_index")]
+            return "kept", None, self._close_parts(s, stale, end_ns, why)
+        if s is self.session and s.state is State.RECORDING:
+            if nid in s.live or nid in s.pending_restart:
+                # Back on an older clip of this session: _restart_on_reconnect stops it first (its
+                # part.ended closes the part). Not recording it: the open part is closed here.
+                closed = [] if same else self._close_parts(s, open_parts, end_ns, why)
+                if nid not in s.pending_restart:
+                    s.pending_restart[nid] = open_parts[-1].name if open_parts else \
+                        s.last_name.get(nid, KEYPAD_CLIP_NAME)
+                    s.restart_reasons[nid] = why
+                if nid in s.live:
+                    # Out of the live set until its next clip starts (a queued part.ended then
+                    # can't cancel the auto-stop its restart carries on).
+                    self._set_live(s, device, False, why)
+                return "restarted", s.restart_reasons.get(nid, RESUME_RESTART), closed
+        if same:
+            if s is self.session and s.state is State.PAUSED:
+                self._stop_stray(device, s.session_id, "paused while offline")
+                return "stopped", "paused", []
+            if s.state is not State.RECORDING:
+                state = "ended" if s.state in (State.ENDED, State.COLLECTING, State.DONE) else s.state.value
+                self._stop_stray(device, s.session_id, f"{state} while offline")
+                return "stopped", state, []
+            self._stop_stray(device, s.session_id, "not live")
+            return "stopped", "not live", []
+        return "none", None, self._close_parts(s, open_parts, end_ns, why)
+
+    def _close_parts(self, s: Session, parts: list[Part], end_ns: int, reason: str) -> list[str]:
+        """Close parts the camera no longer records, end estimated (a late part.ended still sets
+        the real time). Returns their file names."""
+        wall = self._wall_at(end_ns)
+        for p in parts:
+            p.end_hub_ns, p.end_wall = end_ns, wall
+            self._events.append(ev.PART_ENDED, node_id=p.node_id, label=p.label, name=p.name,
+                                session_id=s.session_id, segment_index=_segment_of(s, p), part=p.part,
+                                filename=p.filename, end_hub_ns=end_ns, estimated=True, reason=reason)
+        return [p.filename for p in parts]
 
     # --- node facts (via DeviceRegistry) ------------------------------------------------------
 
@@ -1846,7 +1938,7 @@ class SessionService:
             self._events.append(
                 ev.NODE_ORPHAN_RECORDING, node_id=device.node_id, label=device.label, recording_state=copy.deepcopy(rs)
             )
-        self._reconcile_restored(device)
+        self._reconcile(device)
         self._collect_on_reconnect(device)
         self._restart_on_reconnect(device)
         self._refresh_timelines()
@@ -1903,7 +1995,14 @@ class SessionService:
             self._events.append(ev.PART_STARTED, node_id=device.node_id, label=device.label, name=clip.name,
                                 start_hub_ns=now, **body)
             expected = device.node_id in self._starting or device.node_id in s.live
-            if s.state is not State.RECORDING or not expected:
+            latest = [c for c in s.clips.values() if c.node_id == device.node_id][-1:]
+            if (not expected and s.state is State.RECORDING and s is self.session and msg["part"] > 1
+                    and latest == [clip] and not any(p.open and p.node_id == device.node_id for p in s.parts
+                                                     if p is not part)):
+                # The node split its current clip (its part.ended took it out of the live set),
+                # e.g. queued during a Wi-Fi drop: the same recording, live again.
+                self._set_live(s, device, True, "split")
+            elif s.state is not State.RECORDING or not expected:
                 if stem in s.restored_stems and s.state in (State.RECORDING, State.PAUSED):
                     # A clip from before a hub restart: the hub lost track, the camera did not.
                     # Never stopped for that (AD-13); counted live again while the session records.

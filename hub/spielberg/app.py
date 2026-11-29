@@ -222,7 +222,11 @@ class Hub:
         self.monitor_app = build_monitor_app(self.monitor)
         common = dict(log_config=None, lifespan="auto", ws="websockets-sansio", timeout_graceful_shutdown=3)
         self.node_server = _Server(
-            uvicorn.Config(self.node_app, host=NODE_HOST, port=self.config.node_port, **common)
+            # Heartbeat (Story 4.2): a phone that stops answering pings is dropped within
+            # offline_after_s instead of uvicorn's default 20 + 20 s.
+            uvicorn.Config(self.node_app, host=NODE_HOST, port=self.config.node_port,
+                           ws_ping_interval=self.config.heartbeat_s,
+                           ws_ping_timeout=self.config.offline_after_s - self.config.heartbeat_s, **common)
         )
         self.mcp_server = _Server(uvicorn.Config(self.mcp_app, host=MCP_HOST, port=self.config.mcp_port, **common))
         self.monitor_server = _Server(

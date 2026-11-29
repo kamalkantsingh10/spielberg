@@ -225,3 +225,21 @@ def test_no_confirmation_when_zero(kenv):  # noqa: F811
     svc._stop_confirm_s = 0
     press("primary")
     assert press("key3")["action"] == "end"
+
+
+def test_reconciled_lines_per_action():
+    cam = {"node_id": NODE, "label": "iphone17"}
+    events = seq(
+        (0, "session.created", S(path=PATH, by="agent")),
+        (10, "node.reconciled", S(**cam, action="kept", closed=[], offline_s=42.0)),
+        (20, "node.reconciled", S(**cam, action="restarted", reason="reconnect", closed=["a.mov"])),
+        (30, "node.reconciled", S(**cam, action="stopped", reason="paused", closed=[], offline_s=3.4)),
+        (40, "node.reconciled", S(**cam, action="none", closed=["b.mov"])),
+    )
+    lines = format_timeline(SID, PATH, WALL, T0, events)[1:]
+    assert [line.rstrip() for line in lines] == [
+        "14:35:24  ↺ iphone17 back       still recording   (offline 42.0 s)",
+        "14:35:34  ↺ iphone17 back       not on its clip: restarting",
+        "14:35:44  ↺ iphone17 back       still recording: stopped (session paused)   (offline 3.4 s)",
+        "14:35:54  ↺ iphone17 back       not recording",
+    ]

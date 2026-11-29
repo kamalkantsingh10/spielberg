@@ -181,6 +181,13 @@ def format_timeline(session_id: str, path: str, created_wall: datetime, created_
             b.add(e.hub_ns, "⚠", "stop requested — waiting for confirmation (keypad)")
         elif t == ev.KEYPAD_STOP_CANCELLED:
             b.add(e.hub_ns, "↩", "stop cancelled", f"({d.get('reason')})")
+        elif t == ev.NODE_RECONCILED:
+            action = d.get("action")
+            text = {"kept": "still recording", "restarted": "not on its clip: restarting",
+                    "stopped": f"still recording: stopped (session {d.get('reason')})"}.get(action, "not recording")
+            if d.get("offline_s") is not None:
+                text += f"   (offline {duration_text(d['offline_s'])})"
+            b.add(e.hub_ns, "↺", f"{d.get('label')} back", text)
         elif t == ev.SESSION_RESTARTED:
             b.add(e.hub_ns, "▶", f"{d.get('label')} restarted",
                   "after hub restart" if d.get("reason") == "hub_restart" else "after reconnect")

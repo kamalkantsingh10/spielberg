@@ -284,3 +284,12 @@ Still to check by hand on the phone (Story 1.7):
       finishes after the stop.
 - [ ] Turning Wi-Fi off for ~20 s mid-upload and back on resumes from the
       hub's committed bytes (HEAD), not from 0.
+
+Still to check by hand on the phone (Story 4.2, nothing changed in the app):
+
+- [ ] Recording a session, turn the phone's Wi-Fi off for 60 s and on again.
+      The phone keeps `● REC` the whole time (status `reconnecting`, then
+      connected again). The hub logs `device.offline` within ~15 s and, after
+      the reconnect, `node.reconciled {action: kept}`; no `record.stop`. After
+      `end_session` the clip is one continuous file (no gap, `ffprobe`
+      duration matches the wall time).
