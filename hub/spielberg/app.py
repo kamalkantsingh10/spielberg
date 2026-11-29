@@ -205,6 +205,7 @@ class Hub:
         ]
         previews: asyncio.Task[None] | None = None
         keypad: asyncio.Task[None] | None = None
+        usb_android: asyncio.Task[None] | None = None
         try:
             while not self.started:
                 done = [t for t in tasks if t.done()]
@@ -219,6 +220,10 @@ class Hub:
                 if self.keypad is not None:
                     keypad = asyncio.create_task(self._keypad_loop(), name="keypad")
                     keypad.add_done_callback(_log_crash)
+                if self.hardware:
+                    from .adapters import android_usb
+                    usb_android = asyncio.create_task(android_usb.run(self.config.node_port), name="android-usb")
+                    usb_android.add_done_callback(_log_crash)
             if self.started and self.advertiser is not None:
                 try:
                     await self.advertiser.start()
@@ -227,9 +232,10 @@ class Hub:
             results = await asyncio.gather(*tasks, return_exceptions=True)
         finally:
             self.request_stop()
-            if previews is not None:
-                previews.cancel()
-                await asyncio.gather(previews, return_exceptions=True)
+            for t in (previews, usb_android):
+                if t is not None:
+                    t.cancel()
+                    await asyncio.gather(t, return_exceptions=True)
             await self._shutdown_hardware(keypad)
             if self.advertiser is not None:
                 with contextlib.suppress(Exception):

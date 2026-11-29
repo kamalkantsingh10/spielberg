@@ -9,6 +9,9 @@ enum Identity {
     /// default (clip files are named after it). Unknown models get `iphone`.
     static var defaultLabel: String { defaultLabel(forModel: Capabilities.machineModel()) }
 
+    /// The label every phone got before defaults came from the model.
+    static let legacyDefaultLabel = "iphone17"
+
     static func defaultLabel(forModel model: String) -> String {
         let known: [String: String] = [
             "iPhone12,1": "iphone11", "iPhone12,3": "iphone11pro", "iPhone12,5": "iphone11promax",
@@ -44,6 +47,11 @@ enum Identity {
     /// default is used without overwriting what is stored.
     static var label: String {
         switch read(labelAccount) {
+        case let .found(existing) where existing == legacyDefaultLabel && !Capabilities.machineModel().hasPrefix("iPhone18,"):
+            // One-time migration: every phone used to default to "iphone17". Keep it on
+            // the 17 (its clips already carry it); give any other model its own name.
+            write(defaultLabel, account: labelAccount)
+            return defaultLabel
         case let .found(existing) where isValidLabel(existing):
             return existing
         case .failed:

@@ -52,12 +52,12 @@ development_status:
   2-3-a-keypad-button-records-the-screen-with-no-dialog: done
   epic-2-retrospective: optional
 
-  epic-3: backlog
-  3-1-probe-what-the-redmi-and-samsung-really-expose: backlog
-  3-2-the-android-phones-join-the-hub: backlog
-  3-3-the-agent-records-and-configures-on-android: backlog
-  3-4-android-snapshots-and-collection: backlog
-  3-5-a-four-phone-session-with-the-iphone-11-joining: backlog
+  epic-3: in-progress
+  3-1-probe-what-the-redmi-and-samsung-really-expose: done  # Realme 2 probed via adb + app (2026-11-29); J6 pending
+  3-2-the-android-phones-join-the-hub: review  # Realme joins over USB; J6 not tried
+  3-3-the-agent-records-and-configures-on-android: review  # verified on the Realme
+  3-4-android-snapshots-and-collection: review  # verified on the Realme (USB)
+  3-5-a-four-phone-session-with-the-iphone-11-joining: in-progress  # iPhone 11 joins as iphone11
   epic-3-retrospective: optional
 
   epic-4: backlog

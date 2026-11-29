@@ -36,3 +36,9 @@
   evidence: Proposed 2026-11-28. Before replanning Epic 3, probe the real camera over ONVIF: fps at 4K (many IMX415 boards do only 15-20 fps), bitrate cap, ONVIF zoom speed (ContinuousMove velocity), autofocus behaviour while zooming. Waiting on Kamal for the camera's IP and credentials.
   status: DEFERRED (Kamal, 2026-11-29). Probed; good picture, but 1x is too tight for a desk-height mount. It is only worth it fixed to the ceiling as an overhead camera (1x ≈ whole desk, 36x ≈ 5 cm macro, estimated), and Kamal can't mount it yet. Epic 3 stays as planned for now; the hope is that the other cameras give enough zoom, or the iPhone becomes the overhead camera.
   probe_findings: Found via WS-Discovery on the LAN (DHCP, was .40). ONVIF_ICAMERA / MCL12D2_AF, fw V3.4.5.2. Factory-default login (not recorded here). Main stream rtsp :554/stream0 = HEVC 2592x1944 @ 25 fps + G.711 audio (not 4K/30); stream1 = 704x576. ONVIF accepts any password (auth not enforced) and GetStreamUri leaks the password MD5; RTSP does enforce auth. PTZ: zoom continuous/absolute/relative and 255 presets; GetStatus does not report zoom position. Imaging (focus/exposure) and Recording/Replay services exist. Camera clock is 2018 (no NTP). Zoom confirmed working by eye; zoom/AF speed and close focus at 36x still untested. Overhead mount needs an image flip and a PoE run to the ceiling.
+- source_spec: none (Epic 3, Android node, 2026-11-29)
+  summary: Android clips hit MediaRecorder's 4 GB cap after about 27 min at 20 Mbit/s; split into _p2 parts before it (Story 4.4), or lower the bitrate.
+  evidence: An 8 s 1080p clip on the Realme 2 is 20 MB. Today's shots are short, so it does not bite yet.
+- source_spec: none (Epic 3, Android node, 2026-11-29)
+  summary: The hub names every clip .mov; Android files are MP4 inside. Use per-platform extensions (CLIP_EXT in core/session.py) if an editor ever minds.
+  evidence: ffprobe and editors read them fine; the name is cosmetic.
