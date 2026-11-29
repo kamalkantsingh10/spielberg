@@ -11,6 +11,8 @@ Type=simple
 WorkingDirectory=%h/Documents/backyardbotics/spielberg/hub
 ExecStart=%h/.local/bin/uv run --frozen spielberg-hub
 Environment=PYTHONUNBUFFERED=1
+# ROS puts its packages on PYTHONPATH in interactive shells; keep them out of the hub.
+UnsetEnvironment=PYTHONPATH
 Restart=on-failure
 RestartSec=3
 
