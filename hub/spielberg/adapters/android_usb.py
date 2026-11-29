@@ -21,6 +21,7 @@ log = logging.getLogger("spielberg.android_usb")
 APP_PACKAGE = "com.backyardbotics.spielberg"
 APP_ACTIVITY = f"{APP_PACKAGE}/.MainActivity"
 POLL_S = 3.0
+RESTART_MIN_S = 30.0  # a phone flickering on a bad cable must not restart adb every poll
 
 
 def find_adb() -> str | None:
@@ -65,9 +66,12 @@ async def run(port: int, adb: str | None = None) -> None:
         log.info("adb not found; USB Android phones are not linked")
         return
     linked: set[str] = set()
+    loop = asyncio.get_running_loop()
+    last_restart = -RESTART_MIN_S
     while True:
         code, out = await _adb(adb, "devices")
-        if code == 0 and stuck_permissions(out):
+        if code == 0 and stuck_permissions(out) and loop.time() - last_restart >= RESTART_MIN_S:
+            last_restart = loop.time()
             log.info("adb server restarted (a replugged phone was stuck on 'no permissions')")
             await _adb(adb, "kill-server")
             code, out = await _adb(adb, "devices")
