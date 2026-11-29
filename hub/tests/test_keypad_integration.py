@@ -140,7 +140,7 @@ def test_acceptance_press_sequence(tmp_path: Path):
         assert [len(seg["parts"]) for seg in manifest["segments"]] == [2, 2]
         assert [m["text"] for m in manifest["markers"]] == ["nice take"]
         assert [h["actor"] for h in manifest["state_history"]] == ["keypad", "keypad", "keypad", "keypad", "hub", "hub"]
-        assert sorted(f.name for f in path.iterdir()) == sorted(["manifest.json", "clips.csv", "timeline.txt", *names])
+        assert sorted(f.name for f in path.iterdir()) == sorted(["manifest.json", "clips.csv", "timeline.txt", "session-state.json", *names])
         timeline = (path / "timeline.txt").read_text().splitlines()
         assert timeline[0].startswith(f"Session {path.name}   (folder: {path}, created ")
         body = [line[10:] for line in timeline[1:]]  # without the HH:MM:SS

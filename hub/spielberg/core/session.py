@@ -24,6 +24,14 @@ start_recording fails with USER_PAUSED. The screen is a keypad-only pseudo-devic
 `screen`) reached through the ScreenRecorder port: it records `screen_<NN>.mp4` straight into
 the session folder while the session is recording and `screen_on` is set.
 
+Hub restart (Story 4.3): `_save` also writes session-state.json (live set, clip counters, pending
+restarts, auto-stop deadlines, boot id). At start the app hands every unfinished session's files to
+`restore`, which carries each one on in its state. Cameras are reconciled as they reconnect: one
+still recording its open part keeps it; one that isn't gets that part closed (end estimated) and,
+if it was live and the session records, is restarted with its next clip. The hub never stops a
+camera because it lost its own state. A session from an earlier boot (CLOCK_MONOTONIC restarted)
+is ended instead (actor hub, reason "hub rebooted") and collected as usual.
+
 asyncio is used here only for gather and Lock (concurrency, no I/O); the core still reaches
 the outside world through the ports.
 """
@@ -80,6 +88,8 @@ AUTO_STOP_RETRY_MAX_S = 5.0
 # Automatic re-requests of a file after file.failed / file.verify_failed (with auto_collect);
 # after these, collect_files is the retry.
 AUTO_RETRY_DELAYS_S = (10.0, 30.0, 60.0)
+# A camera back from a hub restart whose record.start fails is tried again after these delays.
+RESTART_RETRY_S = (1.0, 2.0, 4.0)
 # Suffixes tried when <session_id>/ already exists (create right after a cancel, same second).
 MAX_SESSION_ID_SUFFIX = 99
 T = TypeVar("T")
@@ -273,6 +283,20 @@ class Session:
     # Health warnings in force (Story 4.1): (code, device label) -> message. Diffed after every
     # evaluation, so health.warning / health.cleared are logged only when one starts or stops.
     health_active: Warnings = field(default_factory=dict)
+    # Hub restart (Story 4.3). Why each pending_restart entry restarts (event reason).
+    restart_reasons: dict[str, str] = field(default_factory=dict)
+    # Reloaded from disk: node_id -> stem of the clip it had open, until it reconnects; and every
+    # clip stem assigned before the restart (a part.started of one is never a stray).
+    restored_open: dict[str, str] = field(default_factory=dict)
+    restored_stems: set[str] = field(default_factory=set)
+    # Parts a reboot closed at their last known time: a late part.ended keeps that time (its
+    # arrival time is on the new boot's clock, not comparable).
+    reboot_closed: set[str] = field(default_factory=set)
+    # timeline.txt as it was at the restart (kept on top), and the (wall, hub_ns) that dates the
+    # new lines (a reboot restarted the hub clock).
+    timeline_prefix: list[str] = field(default_factory=list)
+    timeline_anchor: tuple[datetime, int] | None = None
+    timeline_seed: tuple[set[tuple[str, str]], set[tuple[str, str]]] = field(default_factory=lambda: (set(), set()))
 
     def csv_rows(self) -> list[dict[str, str]]:
         return [p.csv_row() for seg in self.segments for p in seg.parts]
@@ -357,6 +381,7 @@ class SessionService:
         stop_confirm_s: float = DEFAULT_STOP_CONFIRM_S,
         health: HealthThresholds | None = None,
         local_cameras: Iterable[str] = (),
+        boot_id: str | None = None,
     ) -> None:
         self._clock = clock
         self._wall = wall
@@ -365,6 +390,8 @@ class SessionService:
         self._link = link
         self._storage = storage
         self._scheduler = scheduler
+        # The OS boot this process runs in (CLOCK_MONOTONIC is only comparable within one boot).
+        self._boot_id = boot_id
         self._default_folder = default_folder
         self._auto_collect = auto_collect
         # Every session of this hub process, by session_id; `session` is the latest.
@@ -375,6 +402,10 @@ class SessionService:
         # Per node_id: the auto-stop timer from start_recording(duration_s).
         self._timers: dict[str, Cancellable] = {}
         self._timer_info: dict[str, tuple[int, str, float]] = {}  # node_id -> (deadline ns, name, duration_s)
+        # The deadline start_recording(duration_s) set (not moved by stop retries), kept while a
+        # camera is restarted after a hub restart; and which session each timer belongs to.
+        self._auto_stop_due: dict[str, tuple[int, str, float]] = {}
+        self._timer_session: dict[str, str] = {}
         # node_ids with a record.start in flight: their part.started is expected, not stray.
         self._starting: set[str] = set()
         self._tasks: set[asyncio.Future[None]] = set()  # file verifications in flight
@@ -577,6 +608,7 @@ class SessionService:
                 for node_id in list(s.pending_restart):
                     if wanted is None or s.devices[node_id].label in wanted:
                         del s.pending_restart[node_id]
+                        s.restart_reasons.pop(node_id, None)
             if devices is None:
                 # Every connected camera, plus live ones that dropped off (reported offline).
                 targets: list[tuple[str, Device | None]] = [(d.label, d) for d in self._registry.connected()]
@@ -673,6 +705,7 @@ class SessionService:
         s.user_hold = False
         s.resume_live.clear()
         s.pending_restart.clear()
+        s.restart_reasons.clear()
         s.resume_auto_stop.clear()
         self._transition(s, Trigger.END, actor)
         if s.segment is not None and s.segment.end_hub_ns is None:
@@ -875,9 +908,10 @@ class SessionService:
         remembered = {nid: s.last_name.get(nid, KEYPAD_CLIP_NAME) for nid in s.live}
         remembered.update(s.pending_restart)  # still offline since the last resume
         s.pending_restart = {}
+        s.restart_reasons = {}
         s.resume_auto_stop = {}
         for nid in s.live:
-            info = self._timer_info.get(nid)
+            info = self._auto_stop_due.get(nid) or self._timer_info.get(nid)
             if info is not None:
                 deadline, name, duration_s = info
                 s.resume_auto_stop[nid] = (max(0.0, (deadline - now) / 1e9), name, duration_s)
@@ -931,23 +965,50 @@ class SessionService:
                 self._schedule_auto_stop(s, nid, remaining, name, duration_s)
 
     def _restart_on_reconnect(self, device: Device) -> None:
-        """A camera that was offline at the resume came back while the session still records."""
+        """A camera that was offline at the resume (or live when the hub restarted, and back not
+        recording) came back while the session still records: it starts its next clip."""
         s = self.session
         if s is None or device.node_id not in s.pending_restart or self._scheduler is None:
             return
 
-        async def go() -> None:
+        async def go(attempt: int = 1) -> None:
             async with self._exclusive("restart_on_reconnect"):
-                d = self._registry.get(device.node_id)
-                if (self.session is not s or s.state is not State.RECORDING or device.node_id not in s.pending_restart
+                nid = device.node_id
+                d = self._registry.get(nid)
+                if (self.session is not s or s.state is not State.RECORDING or nid not in s.pending_restart
                         or d is None or not d.connected):
                     return
-                name = s.pending_restart.pop(device.node_id)
+                name = s.pending_restart.pop(nid)
+                reason = s.restart_reasons.pop(nid, "reconnect after resume")
+                if nid in s.live:  # live through a hub restart, but it isn't recording now
+                    self._set_live(s, d, False, reason)
+                due = self._auto_stop_due.get(nid)
+                if due is not None and due[0] <= self._clock.monotonic_ns():
+                    # Its clip's auto-stop came due while it was away: it is done, not restarted.
+                    self._cancel_auto_stop(nid)
+                    self._save(s)
+                    return
                 results = await self._start_devices(s, [(d.label, d, name)])
                 self._restore_auto_stops(s)
-                self._save(s)
+                if results[0].get("ok") and due is not None:
+                    # The new clip stops at the original deadline (_auto_stop may have dropped the
+                    # timer while the camera was out of the live set).
+                    left = max(0.0, (due[0] - self._clock.monotonic_ns()) / 1e9)
+                    self._schedule_auto_stop(s, nid, left, due[1], due[2])
+                retry_in = None
+                if (not results[0].get("ok") and reason == "hub_restart" and attempt <= len(RESTART_RETRY_S)
+                        and d.connected and self._scheduler is not None):
+                    # A camera just back from a hub restart may not have its picture yet: try
+                    # again a few times before leaving it out of the live set.
+                    retry_in = RESTART_RETRY_S[attempt - 1]
+                    s.pending_restart[nid], s.restart_reasons[nid] = name, reason
+                    self._scheduler.call_later(retry_in, lambda: go(attempt + 1))
+                extra: dict[str, Any] = {"retry_in_s": retry_in} if retry_in is not None else {}
+                if retry_in is None and not results[0].get("ok") and reason == "hub_restart" and attempt > 1:
+                    extra["gave_up"] = True
                 self._events.append(ev.SESSION_RESTARTED, session_id=s.session_id, label=d.label, results=results,
-                                    reason="reconnect after resume")
+                                    reason=reason, **extra)
+                self._save(s)  # after the event: its timeline line
 
         self._scheduler.call_later(0, go)
 
@@ -1514,6 +1575,265 @@ class SessionService:
         return {**report_values(d.health), "age_s": self._age_s(d.health_hub_ns, now),
                 "warnings": [code for code, dev in active if dev == d.label]}
 
+    # --- hub restart (Story 4.3) ------------------------------------------------------------
+
+    def _state_file(self, s: Session) -> dict[str, Any]:
+        """session-state.json: what `restore` needs beyond the manifest."""
+        auto_stop = {}
+        if s is self.session:
+            auto_stop = {nid: {"deadline_hub_ns": d, "name": name, "duration_s": dur}
+                         for nid, (d, name, dur) in self._auto_stop_due.items()
+                         if nid in s.live or nid in s.pending_restart}
+        return {
+            "boot_id": self._boot_id,
+            "live": list(s.live),
+            "clips": {stem: {"name": c.name, "clip": c.clip, "node_id": c.node_id, "label": c.label,
+                             "filename": c.filename} for stem, c in s.clips.items()},
+            "clip_counts": {f"{name}|{label}": n for (name, label), n in s.clip_counts.items()},
+            "last_name": dict(s.last_name),
+            "resume_live": dict(s.resume_live),
+            "pending_restart": dict(s.pending_restart),
+            "restart_reasons": {n: r for n, r in s.restart_reasons.items() if n in s.pending_restart},
+            "restored_open": dict(s.restored_open),
+            "user_hold": s.user_hold,
+            "auto_stop": auto_stop,
+            "resume_auto_stop": {nid: list(v) for nid, v in s.resume_auto_stop.items()},
+            "screen_clips": s.screen_clips,
+            "reboot_closed": sorted(s.reboot_closed),
+            "created_wall": s.created_wall.isoformat() if s.created_wall else None,
+        }
+
+    def restore(self, entries: Iterable[dict[str, Any]]) -> dict[str, Any]:
+        """Hub start: carry on every unfinished session. Each entry is what the app read from one
+        session folder: {path, manifest, state (session-state.json), timeline (text), error}. A
+        session that can't be rebuilt is skipped and named in hub.restarted. Logs hub.restarted
+        (first, when there was anything to reload) and returns {reloaded, skipped, rebooted,
+        open_paths}. Call before any node connects."""
+        entries = list(entries)
+        loaded: list[tuple[Session, dict[str, Any]]] = []
+        skipped: list[dict[str, Any]] = []
+        for e in entries:
+            path = e.get("path")
+            try:
+                if e.get("error"):
+                    raise ValueError(e["error"])
+                s, st = self._load(e)
+            except Exception as exc:
+                skipped.append({"path": path, "reason": f"{type(exc).__name__}: {exc}"[:300]})
+                continue
+            if s.state is State.DONE:
+                continue  # finished: nothing to carry on (it drops out of the index)
+            if s.session_id in self.sessions or any(o.session_id == s.session_id for o, _ in loaded):
+                skipped.append({"path": path, "reason": f"duplicate session_id {s.session_id}"})
+                continue
+            loaded.append((s, st))
+        loaded.sort(key=lambda item: item[0].created_wall or datetime.fromisoformat(item[0].created_at))
+        rebooted = [s.session_id for s, st in loaded
+                    if self._boot_id is not None and st.get("boot_id") not in (None, self._boot_id)]
+        wall, now = self._wall.local_now(), self._clock.monotonic_ns()
+        for s, _ in loaded:
+            s.first_seq = self._events.last_seq  # hub.restarted is the first line of this run
+            s.timeline_anchor = (wall, now)
+            cams = [p for p in s.parts if p.node_id != SCREEN]
+            s.timeline_seed = ({(p.node_id, p.filename) for p in cams},
+                               {(p.node_id, p.filename) for p in cams if p.collected})
+            self.sessions[s.session_id] = s
+        restarted = None
+        if loaded or skipped:
+            restarted = self._events.append(ev.HUB_RESTARTED, reloaded=[s.session_id for s, _ in loaded],
+                                            skipped=skipped, rebooted=rebooted, boot_id=self._boot_id)
+
+        def pick_latest() -> None:
+            open_ones = [s for s, _ in loaded if s.state in OPEN_STATES]
+            self.session = open_ones[-1] if open_ones else (loaded[-1][0] if loaded else None)
+
+        pick_latest()
+        for s, st in list(loaded):
+            try:
+                if s.session_id in rebooted:
+                    self._end_rebooted(s)
+                else:
+                    self._carry_on(s, st)
+                self._save(s)
+            except Exception as exc:  # one bad session must not keep the hub from starting
+                loaded.remove((s, st))
+                self.sessions.pop(s.session_id, None)
+                for nid in [n for n, sid in self._timer_session.items() if sid == s.session_id]:
+                    self._cancel_auto_stop(nid)
+                skipped.append({"path": s.path, "reason": f"{type(exc).__name__}: {exc}"[:300]})
+                if s.session_id in rebooted:
+                    rebooted.remove(s.session_id)
+                if restarted is not None:  # the log entry agents read reflects it
+                    restarted.data["reloaded"] = [x.session_id for x, _ in loaded]
+                pick_latest()
+        self.check_health()
+        return {"reloaded": [s.session_id for s, _ in loaded], "skipped": skipped, "rebooted": rebooted,
+                "open_paths": [s.path for s, _ in loaded if s.state is not State.DONE]}
+
+    def _load(self, e: dict[str, Any]) -> tuple[Session, dict[str, Any]]:
+        """A Session from its manifest and session-state.json (pure: dicts in)."""
+        m, st = e["manifest"], e["state"]
+        if not isinstance(m, dict) or not isinstance(st, dict):
+            raise ValueError("manifest or session-state.json missing")
+        created_wall = datetime.fromisoformat(st.get("created_wall") or m["created_at"])
+        s = Session(
+            session_id=m["session_id"], path=e["path"], created_at=m["created_at"],
+            created_hub_ns=m["created_hub_ns"], planned_duration_s=m["planned_duration_s"],
+            machine=SessionStateMachine(State(m["state"])), state_history=copy.deepcopy(m["state_history"]),
+            markers=copy.deepcopy(m["markers"]), settings_changes=copy.deepcopy(m["settings_changes"]),
+            user_hold=bool(m.get("user_hold", False)), created_wall=created_wall,
+        )
+        for nid, d in m["devices"].items():
+            s.devices[nid] = SessionDevice(d["label"], d.get("model"), copy.deepcopy(d.get("configured")),
+                                           d.get("kind", "camera"))
+        fields = set(Part.__dataclass_fields__) - {"failed", "verifying", "auto_retries"}
+        for g in m["segments"]:
+            seg = Segment(g["index"], g["start_hub_ns"], g.get("end_hub_ns"))
+            seg.parts = [Part(**{k: v for k, v in p.items() if k in fields}) for p in g["parts"]]
+            s.segments.append(seg)
+        for stem, c in (st.get("clips") or {}).items():
+            if c.get("node_id") in s.devices:
+                s.clips[stem] = Clip(c["name"], int(c["clip"]), c["node_id"], c["label"], c["filename"])
+        for p in s.parts:
+            if p.node_id == SCREEN:
+                s.screen_clips = max(s.screen_clips, p.clip)
+                continue
+            stem = _SPLIT_SUFFIX.sub("", p.filename.rsplit(".", 1)[0])
+            s.clips.setdefault(stem, Clip(p.name, p.clip, p.node_id, p.label, f"{stem}.{CLIP_EXT}"))
+        for key, n in (st.get("clip_counts") or {}).items():
+            name, _, label = key.partition("|")
+            s.clip_counts[(name, label)] = int(n)
+        for c in s.clips.values():
+            s.clip_counts[(c.name, c.label)] = max(s.clip_counts.get((c.name, c.label), 0), c.clip)
+        s.screen_clips = max(s.screen_clips, int(st.get("screen_clips") or 0))
+        s.restored_stems = set(s.clips)
+        s.reboot_closed = {f for f in st.get("reboot_closed") or [] if isinstance(f, str)}
+        known = s.devices
+        s.live = dict.fromkeys(n for n in st.get("live") or [] if n in known)
+        s.last_name = {n: v for n, v in (st.get("last_name") or {}).items() if n in known}
+        s.resume_live = {n: v for n, v in (st.get("resume_live") or {}).items() if n in known}
+        s.pending_restart = {n: v for n, v in (st.get("pending_restart") or {}).items() if n in known}
+        s.restart_reasons = {n: v for n, v in (st.get("restart_reasons") or {}).items() if n in s.pending_restart}
+        s.restored_open = {n: v for n, v in (st.get("restored_open") or {}).items() if n in known}
+        s.resume_auto_stop = {n: (float(v[0]), str(v[1]), float(v[2]))
+                              for n, v in (st.get("resume_auto_stop") or {}).items() if n in known}
+        st = {**st, "auto_stop": {n: (int(a["deadline_hub_ns"]), str(a["name"]), float(a["duration_s"]))
+                                  for n, a in (st.get("auto_stop") or {}).items() if n in known}}
+        prefix = (e.get("timeline") or "").rstrip("\n")
+        s.timeline_prefix = prefix.split("\n") if prefix else \
+            format_timeline(s.session_id, s.path, created_wall, s.created_hub_ns, [])[:1]
+        return s, st
+
+    def _carry_on(self, s: Session, st: dict[str, Any]) -> None:
+        """Same boot: the session continues in its state. Every camera with an open part waits
+        to be reconciled when it reconnects; live ones are restarted then if they aren't
+        recording. The screen recorder died with the hub: its open part is closed now."""
+        now = self._clock.monotonic_ns()
+        for p in s.parts:
+            if not p.open:
+                continue
+            if p.node_id == SCREEN:
+                self._close_screen_part(p, now, None)
+                self._events.append(ev.SCREEN_STOPPED, session_id=s.session_id, filename=p.filename,
+                                    files=[p.filename], reason="hub_restart", duration_s=None)
+            else:
+                s.restored_open[p.node_id] = _SPLIT_SUFFIX.sub("", p.filename.rsplit(".", 1)[0])
+        if s.state is State.RECORDING:
+            for nid in s.live:
+                if nid not in s.pending_restart:
+                    stem = s.restored_open.get(nid)
+                    clip = s.clips.get(stem) if stem else None
+                    s.pending_restart[nid] = clip.name if clip else s.last_name.get(nid, KEYPAD_CLIP_NAME)
+                    s.restart_reasons[nid] = "hub_restart"
+            if s is self.session and self._scheduler is not None:
+                for nid, (deadline, name, dur) in st["auto_stop"].items():
+                    if nid in s.live:
+                        self._schedule_auto_stop(s, nid, max(0.0, (deadline - now) / 1e9), name, dur)
+        elif s.state is State.ENDED:
+            self._settle_ended(s)
+
+    def _end_rebooted(self, s: Session) -> None:
+        """A session from an earlier boot: its hub_ns can't be compared with this boot's clock,
+        so it ends here, dated at its last known time, and is collected as usual."""
+        last = max([s.created_hub_ns, *(h["hub_ns"] for h in s.state_history), *(m["hub_ns"] for m in s.markers),
+                    *(c["hub_ns"] for c in s.settings_changes),
+                    *(t for g in s.segments for t in (g.start_hub_ns, g.end_hub_ns) if t is not None),
+                    *(t for p in s.parts for t in (p.start_hub_ns, p.end_hub_ns) if t is not None)])
+        for p in s.parts:
+            if p.open:
+                p.end_hub_ns, p.end_wall = last, None
+                s.reboot_closed.add(p.filename)
+                if p.node_id == SCREEN:
+                    p.collected = True
+                self._events.append(ev.PART_ENDED, node_id=p.node_id, label=p.label, name=p.name,
+                                    session_id=s.session_id, segment_index=_segment_of(s, p), part=p.part,
+                                    filename=p.filename, estimated=True, reason="hub rebooted")
+        if s.segment is not None and s.segment.end_hub_ns is None:
+            s.segment.end_hub_ns = last
+        if s.live:
+            s.live.clear()
+            self._events.append(ev.LIVE_SET, session_id=s.session_id, live=[], change="cleared",
+                                reason="hub rebooted")
+        s.user_hold = False
+        s.resume_live.clear()
+        s.pending_restart.clear()
+        s.restart_reasons.clear()
+        s.resume_auto_stop.clear()
+        if s.state in (State.ARMED, State.RECORDING, State.PAUSED):
+            self._transition(s, Trigger.END, "hub", reason="hub rebooted", hub_ns=last)
+        self._settle_ended(s)
+
+    def _settle_ended(self, s: Session) -> None:
+        """An ended session after a restart: done if nothing is missing, else collecting (with
+        auto_collect); the requests go out as each camera reconnects."""
+        if s.state is not State.ENDED:
+            return
+        if not s.pending():
+            self._transition(s, Trigger.COLLECTED, "hub")
+        elif self._auto_collect:
+            self._transition(s, Trigger.COLLECT, "hub")
+
+    def _reconcile_restored(self, device: Device) -> None:
+        """A camera that had an open part when the hub restarted is back. Still recording that
+        session and segment: the part stays open. Otherwise the part is closed now (end
+        estimated); a live camera is then restarted by _restart_on_reconnect, if the session
+        records."""
+        nid, rs = device.node_id, device.recording_state
+        for s in self.sessions.values():
+            same_session = bool(rs.get("recording")) and rs.get("session_id") == s.session_id
+            # Reloaded with an open part, or recording a reloaded session without one (killed
+            # between a split's part.ended and its next part.started).
+            if s.restored_open.pop(nid, None) is None and not (same_session and s.timeline_anchor is not None):
+                continue
+            open_parts = [p for p in s.parts if p.open and p.node_id == nid]
+            if same_session:
+                # Still recording this session (maybe a split the hub hasn't heard of yet, e.g.
+                # killed between a part.ended and the next part.started): no record.start.
+                s.pending_restart.pop(nid, None)
+                s.restart_reasons.pop(nid, None)
+                if s.state is State.RECORDING and s is self.session and nid not in s.live:
+                    self._set_live(s, device, True, "hub_restart")
+                due = self._auto_stop_due.get(nid)
+                if due is not None and nid not in self._timers and self._scheduler is not None:
+                    # Its auto-stop waited for it (or came due meanwhile): armed again.
+                    left = max(0.0, (due[0] - self._clock.monotonic_ns()) / 1e9)
+                    self._schedule_auto_stop(s, nid, left, due[1], due[2])
+                open_parts = [p for p in open_parts if _segment_of(s, p) != rs.get("segment_index")]
+                if not open_parts:
+                    self._save(s)
+                    continue
+            now = self._clock.monotonic_ns()
+            wall = self._wall.local_now().isoformat(timespec="milliseconds")
+            for p in open_parts:
+                p.end_hub_ns, p.end_wall = now, wall
+                self._events.append(ev.PART_ENDED, node_id=nid, label=p.label, name=p.name,
+                                    session_id=s.session_id, segment_index=_segment_of(s, p), part=p.part,
+                                    filename=p.filename, end_hub_ns=now, estimated=True, reason="hub_restart")
+            if nid in s.live and nid not in s.pending_restart and not same_session:
+                self._cancel_auto_stop(nid)
+                self._set_live(s, device, False, "hub_restart")
+            self._save(s)
+
     # --- node facts (via DeviceRegistry) ------------------------------------------------------
 
     def on_node_ready(self, device: Device) -> None:
@@ -1526,6 +1846,7 @@ class SessionService:
             self._events.append(
                 ev.NODE_ORPHAN_RECORDING, node_id=device.node_id, label=device.label, recording_state=copy.deepcopy(rs)
             )
+        self._reconcile_restored(device)
         self._collect_on_reconnect(device)
         self._restart_on_reconnect(device)
         self._refresh_timelines()
@@ -1583,11 +1904,20 @@ class SessionService:
                                 start_hub_ns=now, **body)
             expected = device.node_id in self._starting or device.node_id in s.live
             if s.state is not State.RECORDING or not expected:
-                # e.g. after a timed-out record.start (the agent was told DEVICE_OFFLINE) or after
-                # the session ended: the hub didn't ask for this recording to run now.
-                self._stop_stray(device, s.session_id, f"late part.started (session {s.state.value})")
+                if stem in s.restored_stems and s.state in (State.RECORDING, State.PAUSED):
+                    # A clip from before a hub restart: the hub lost track, the camera did not.
+                    # Never stopped for that (AD-13); counted live again while the session records.
+                    if s.state is State.RECORDING and s is self.session and device.node_id not in s.live:
+                        s.pending_restart.pop(device.node_id, None)
+                        s.restart_reasons.pop(device.node_id, None)
+                        self._set_live(s, device, True, "hub_restart")
+                else:
+                    # e.g. after a timed-out record.start (the agent was told DEVICE_OFFLINE) or
+                    # after the session ended: the hub didn't ask for this recording to run now.
+                    self._stop_stray(device, s.session_id, f"late part.started (session {s.state.value})")
         else:
-            part.end_hub_ns, part.end_wall = now, wall
+            if msg["filename"] not in s.reboot_closed:
+                part.end_hub_ns, part.end_wall = now, wall
             if part.collected:
                 # The verified size stays; a late part.ended must not overwrite it.
                 if msg["bytes"] != part.bytes:
@@ -1627,16 +1957,23 @@ class SessionService:
     # --- auto-stop (start_recording duration_s) ------------------------------------------------
 
     def _schedule_auto_stop(self, s: Session, node_id: str, delay_s: float, name: str, duration_s: float,
-                            retry_s: float = AUTO_STOP_RETRY_S) -> None:
+                            retry_s: float = AUTO_STOP_RETRY_S, due: bool = True) -> None:
+        """due: this sets the clip's deadline (a stop retry, due=False, keeps the original)."""
         assert self._scheduler is not None
+        kept = self._auto_stop_due.get(node_id)
         self._cancel_auto_stop(node_id)
-        self._timer_info[node_id] = (self._clock.monotonic_ns() + int(delay_s * 1e9), name, duration_s)
+        deadline = self._clock.monotonic_ns() + int(delay_s * 1e9)
+        self._timer_info[node_id] = (deadline, name, duration_s)
+        self._auto_stop_due[node_id] = (deadline, name, duration_s) if due or kept is None else kept
+        self._timer_session[node_id] = s.session_id
         self._timers[node_id] = self._scheduler.call_later(
             delay_s, lambda: self._auto_stop(s.session_id, node_id, duration_s, name, retry_s)
         )
 
     def _cancel_auto_stop(self, node_id: str) -> None:
         self._timer_info.pop(node_id, None)
+        self._auto_stop_due.pop(node_id, None)
+        self._timer_session.pop(node_id, None)
         timer = self._timers.pop(node_id, None)
         if timer is not None:
             timer.cancel()
@@ -1651,6 +1988,8 @@ class SessionService:
             s = self.session
             if s is None or s.session_id != session_id or s.state is not State.RECORDING or node_id not in s.live:
                 return  # already stopped, or the session moved on
+            if node_id in s.pending_restart:
+                return  # back from a hub restart, not recording yet: its restart sees the deadline
             device = self._registry.get(node_id)
             label = device.label if device else s.devices[node_id].label
             if device is None or not device.connected:
@@ -1659,11 +1998,14 @@ class SessionService:
                 result = await self._command(device, "record.stop", {"session_id": s.session_id}, name=name)
                 if result.get("ok") and node_id in s.live:
                     self._set_live(s, device, False, "auto_stop")
+            if result.get("ok"):
+                self._auto_stop_due.pop(node_id, None)
+                self._timer_session.pop(node_id, None)
             retry_in = None
             if not result.get("ok") and node_id in s.live and node_id not in self._timers:
                 retry_in = retry_s
                 self._schedule_auto_stop(s, node_id, retry_s, name, duration_s,
-                                         min(retry_s * 2, AUTO_STOP_RETRY_MAX_S))
+                                         min(retry_s * 2, AUTO_STOP_RETRY_MAX_S), due=False)
             self._events.append(
                 ev.RECORD_AUTO_STOP, session_id=s.session_id, node_id=node_id, label=label,
                 duration_s=duration_s, name=name, result=result, retry_in_s=retry_in,
@@ -1681,13 +2023,18 @@ class SessionService:
             raise HubError(INVALID_STATE, "no active session; call create_session first")
         return self.session
 
-    def _transition(self, s: Session, trigger: Trigger, actor: str) -> None:
-        """Fire `trigger`; `actor` is who caused it: keypad, agent or hub."""
+    def _transition(self, s: Session, trigger: Trigger, actor: str, reason: str | None = None,
+                    hub_ns: int | None = None) -> None:
+        """Fire `trigger`; `actor` is who caused it: keypad, agent or hub. `hub_ns` dates the
+        history entry when it isn't now (a session ended for a reboot: its last known time)."""
         before = s.state
         after = s.machine.fire(trigger)
-        hub_ns = self._clock.monotonic_ns()
+        if hub_ns is None:
+            hub_ns = self._clock.monotonic_ns()
         s.state_history.append({"state": after.value, "hub_ns": hub_ns, "actor": actor})
         detail = {"key": self._keypad_key} if self._keypad_key and actor in ("keypad", "monitor") else {}
+        if reason is not None:
+            detail["reason"] = reason
         self._events.append(
             ev.SESSION_STATE, session_id=s.session_id, trigger=trigger.value, before=before.value, after=after.value,
             actor=actor, **detail,
@@ -1752,6 +2099,7 @@ class SessionService:
 
     def _save(self, s: Session) -> None:
         try:
+            self._storage.write_state(s.path, self._state_file(s))
             self._storage.write_manifest(s.path, s.to_manifest())
             self._storage.write_clips(s.path, list(CSV_COLUMNS), s.csv_rows())
             self._storage.write_timeline(s.path, "\n".join(self.timeline(s)) + "\n")
@@ -1763,9 +2111,13 @@ class SessionService:
         self._publish_status()
 
     def timeline(self, s: Session) -> list[str]:
-        """timeline.txt of `s` as lines (header first), from its events (core/timeline.py)."""
+        """timeline.txt of `s` as lines (header first), from its events (core/timeline.py). After
+        a hub restart: the file as it was, then this run's lines."""
         created = s.created_wall or datetime.fromisoformat(s.created_at)
-        return format_timeline(s.session_id, s.path, created, s.created_hub_ns, self._events.since(s.first_seq))
+        wall, hub_ns = s.timeline_anchor or (created, s.created_hub_ns)
+        lines = format_timeline(s.session_id, s.path, wall, hub_ns, self._events.since(s.first_seq),
+                                *s.timeline_seed)
+        return [*s.timeline_prefix, *lines[1:]] if s.timeline_prefix else lines
 
     def _refresh_timelines(self, _device: Device | None = None) -> None:
         """A device came or went: rewrite timeline.txt of every session not done yet (nothing

@@ -55,6 +55,11 @@ class Storage(Protocol):
         """Replace timeline.txt atomically (the human-readable session log, core/timeline.py)."""
         ...
 
+    def write_state(self, session_dir: str, state: dict[str, Any]) -> None:
+        """Replace session-state.json atomically: what a session needs beyond its manifest to carry
+        on after a hub restart (Story 4.3: live set, clip counters, pending restarts, auto-stops)."""
+        ...
+
     def finish_file(self, session_dir: str, filename: str, nbytes: int, sha256: str) -> str | None:
         """Verify an uploaded clip (Story 1.7): <filename>.part must have exactly nbytes bytes and
         that SHA-256 (lower-case hex). On success rename it to <filename> and return None. On a

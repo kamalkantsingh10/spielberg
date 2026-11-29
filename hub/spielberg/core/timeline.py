@@ -108,11 +108,13 @@ class _Builder:
 
 
 def format_timeline(session_id: str, path: str, created_wall: datetime, created_hub_ns: int,
-                    events: Iterable[Event]) -> list[str]:
+                    events: Iterable[Event], clips: Iterable[tuple[str, str]] = (),
+                    collected: Iterable[tuple[str, str]] = ()) -> list[str]:
     """The timeline lines (header first) of session `session_id` from the hub's events. Events of
     other sessions are skipped; device online/offline and snapshots (which carry no session_id)
-    count while the session is not done."""
-    b = _Builder(created_wall, created_hub_ns)
+    count while the session is not done. `clips` / `collected` ((node_id, filename)) are what a
+    reloaded session already had before these events (for the collected counts)."""
+    b = _Builder(created_wall, created_hub_ns, clips=set(clips), collected=set(collected))
     header = f"Session {session_id}   (folder: {path}, created {created_wall.strftime('%H:%M:%S')})"
     done = False
     for e in events:
@@ -130,6 +132,11 @@ def format_timeline(session_id: str, path: str, created_wall: datetime, created_
             else:
                 size = f"{d['width']}x{d['height']}" if d.get("width") and d.get("height") else ""
                 b.add(e.hub_ns, "◎", f"snapshot {label}", f"{size}  by agent".strip())
+            continue
+        if e.type == ev.HUB_RESTARTED:
+            if session_id in (d.get("reloaded") or []):
+                rebooted = session_id in (d.get("rebooted") or [])
+                b.add(e.hub_ns, "↻", "hub restarted", "(after a reboot: session ended)" if rebooted else "")
             continue
         if sid != session_id:
             continue
@@ -175,7 +182,8 @@ def format_timeline(session_id: str, path: str, created_wall: datetime, created_
         elif t == ev.KEYPAD_STOP_CANCELLED:
             b.add(e.hub_ns, "↩", "stop cancelled", f"({d.get('reason')})")
         elif t == ev.SESSION_RESTARTED:
-            b.add(e.hub_ns, "▶", f"{d.get('label')} restarted", "after reconnect")
+            b.add(e.hub_ns, "▶", f"{d.get('label')} restarted",
+                  "after hub restart" if d.get("reason") == "hub_restart" else "after reconnect")
         elif t == ev.PART_STARTED:
             key = (d["node_id"], d["filename"])
             start = d.get("start_hub_ns", e.hub_ns)

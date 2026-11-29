@@ -45,6 +45,11 @@ class FakeStorage:
         SCHEMAS.validate_manifest(manifest)
         self.manifests.append(manifest)
 
+    def write_state(self, session_dir, state):
+        import json
+        json.dumps(state)  # must be JSON
+        self.__dict__.setdefault("states", {})[session_dir] = state
+
     def write_clips(self, session_dir, columns, rows):
         assert all(list(r) == columns for r in rows)
         self.csv.append(rows)

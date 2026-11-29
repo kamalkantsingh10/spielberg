@@ -205,9 +205,12 @@ one is still collecting; file and part events route to their own session by `ses
 
 ## Session folder
 
-`<folder>/<session_id>/` is flat: `manifest.json`, `clips.csv`, `timeline.txt` and the clip
-files (plus `<filename>.part` only while a file is in flight). `manifest.json`, `clips.csv` and
-`timeline.txt` are rewritten atomically (temp file + rename) after every change.
+`<folder>/<session_id>/` is flat: `manifest.json`, `clips.csv`, `timeline.txt`,
+`session-state.json` and the clip files (plus `<filename>.part` only while a file is in flight).
+All four are rewritten atomically (temp file + rename) after every change.
+`session-state.json` is hub-internal (not a protocol contract, no schema): what the hub needs
+beyond the manifest to carry a session on after a restart (boot id, live set, clip counters,
+pending restarts, auto-stop deadlines).
 `timeline.txt` is for people, not parsers: one line per event in local `HH:MM:SS` with who did
 it (hub/README.md, "Session folder"). `state_history` entries in the manifest may carry an
 optional `actor` (`keypad`, `agent`, `monitor`, `hub`). `clips.csv` has one row per clip file:
@@ -225,6 +228,28 @@ session; a split every `part_max_s` adds `_p2`, `_p3`, with `part` 2, 3). It wri
 into the session folder, so each part is `collected: true` as soon as it closes, with its size
 and no `sha256`; it is never in a `collect.request`. `clips.csv` lists it with camera `screen`.
 No wire message reaches the screen.
+
+## Hub restart (Story 4.3)
+
+Nothing on the wire changes; the hub relies on what is already there. A node never stops
+recording because the hub went away (AD-13), and after the restart the hub reloads every
+unfinished session and reconciles each camera from its `hello.recording_state`:
+
+- recording the same `session_id` and `segment_index` as its open part: the part stays open and
+  the node's queued `part.*` events (with `age_ms`, also a `_p2` split) land in the same clip. No
+  `record.stop` is sent.
+- not recording (or recording something else): the hub closes its open part at the reconnect
+  time and, if the session is recording and the camera was live, sends `record.start` with its
+  next clip name (`..._02.mov`).
+- `collect.request` is sent again on reconnect for a collecting session; `HEAD` answers the bytes
+  already committed, so uploads resume.
+
+A reboot of the hub machine (different kernel boot id) ends the session instead (actor `hub`,
+reason `hub rebooted`): `*_hub_ns` from before the reboot aren't comparable with the new clock.
+
+**Event seqs.** `get_events(since_seq)` seqs start at the hub's wall-clock milliseconds on every
+start (never below the previous start + 10^9), so they increase across restarts and an old cursor keeps working. The first event after a
+start that found unfinished sessions is `hub.restarted {reloaded, skipped, rebooted, boot_id}`.
 
 ## Example handshake
 

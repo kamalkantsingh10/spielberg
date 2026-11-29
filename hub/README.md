@@ -141,7 +141,8 @@ Timing is the hub's clock only: a clip starts and ends when the phone's `part.st
 duration_s,start_hub_ns,end_hub_ns,collected` per clip, ready for the editor.
 
 Session folder: `manifest.json` (the machine-readable record; `state_history` entries carry
-`actor`: keypad, agent, monitor or hub), `clips.csv`, **`timeline.txt`** and the clip files.
+`actor`: keypad, agent, monitor or hub), `clips.csv`, **`timeline.txt`**, `session-state.json`
+(what a restart needs, see "Restart recovery") and the clip files.
 `timeline.txt` is the human-readable log of the shoot, rewritten atomically with the manifest
 (and when a phone comes or goes): local `HH:MM:SS`, one line per thing that happened and who
 did it, so the clips of one shoot read as one story across pauses:
@@ -162,7 +163,7 @@ Lines: ▷ armed / ▶ started, resumed, restarted · ● clip start · ○ clip
 pause or end line when that stopped it) · ▣ screen on/off/recording/stopped · ⏸ paused ·
 ◆ marker · ⚙ settings (zoom, lens, locks, format; by agent, phone or hub) · ◎ snapshot ·
 ⚠ offline, stop requested, verify/upload failures · ✓ online · ↩ stop cancelled · ■ ended ·
-⬆ collecting / each file collected / done. It is generated from the session's events
+⬆ collecting / each file collected / done · ↻ hub restarted. It is generated from the session's events
 (`core/timeline.py`), so it never disagrees with them.
 
 Collection (Story 1.7, `protocol/http.md`): each phone uploads its clips with `HEAD` (committed
@@ -454,6 +455,63 @@ check_interval_s = 60
 
 Try it: `uv run python tools/fake_node.py --health '{"battery_pct": 15, "charging": false, "free_bytes": 20000000000}'`,
 then `create_session` and look for `health.warning` in `get_events`.
+
+## Restart recovery (Story 4.3)
+
+A hub crash, `kill -9` or restart doesn't end the shoot. Next to each `manifest.json` the core
+keeps `session-state.json` (atomic like the manifest): the boot id, live set, clip counters,
+last clip names, `resume_live`, `pending_restart`, `user_hold`, the auto-stop deadlines and the
+creation time. `$XDG_STATE_HOME/spielberg/open-sessions.json` (default
+`~/.local/state/spielberg/`) lists every unfinished session folder, since sessions can live in
+any folder; a folder joins it with its first manifest and leaves when the session is `done`.
+
+On start, before the node port takes a hello, the hub reads that index and every listed
+folder's manifest, `session-state.json` and `timeline.txt`, and carries each session on:
+
+- **recording / paused / armed / collecting** stay as they were, with `user_hold` and the live
+  set. Nothing is restarted while paused (a keypad resume does it, as usual).
+- A camera that reconnects still recording its open part (`hello.recording_state` with the same
+  session and segment) keeps it: no stop, and its later part events (also a `_p2` split) land in
+  the same clip.
+- A live camera that reconnects **not** recording (the local cameras always do: they died with
+  the hub) gets its open part closed at reconnect time (`part.ended` event with
+  `estimated: true, reason: "hub_restart"`) and, while the session records, is restarted as its
+  next clip (`shot_webcam_01.mov` -> `shot_webcam_02.mov`, event `session.restarted`, reason
+  `hub_restart`). A failed restart is tried again after 1, 2 and 4 s (each try is a
+  `session.restarted` with `retry_in_s`); after that the camera is left out of the live set.
+- A camera that never comes back stays in the live set, offline. The hub never stops a camera
+  because it lost its own state; a `part.started` for a clip named before the restart is never a
+  stray. Uploads of a collecting session resume (HEAD answers the committed bytes).
+- **A reboot** (a different `/proc/sys/kernel/random/boot_id`): CLOCK_MONOTONIC restarted, so
+  the hub can't continue the timing. The session's open parts are closed at its last known
+  time, it moves to `ended` (actor `hub`, reason `hub rebooted`) and is collected as usual.
+- A folder whose manifest or state file is missing or unreadable is skipped, named in the event
+  (and kept in the index if it was an OS error, e.g. a disk not mounted yet; a corrupt one drops
+  out). An unreadable index is logged, named in the event, and the hub scans
+  `default_session_dir` for unfinished sessions instead. A camera recording the session it had
+  open keeps its clip and is never sent `record.start`; an auto-stop deadline holds across the
+  restart (a clip whose deadline passed while the hub was down isn't restarted). After the last
+  failed restart try, `session.restarted` carries `gave_up: true`.
+
+The first event of the new run is `hub.restarted {reloaded: [session_id], skipped: [{path,
+reason}], rebooted: [session_id], boot_id}` (only when there was something to reload). Event
+seqs start at the hub's wall-clock milliseconds on every start, but never below the previous
+start + 10^9 (`event-seq.json` in the state dir, so a clock stepped back can't reuse them), so they keep increasing across
+restarts: an agent's old `get_events(since_seq)` cursor gets the new run's events, starting with
+`hub.restarted`. `timeline.txt` keeps its earlier lines and adds `↻ hub restarted`.
+
+Not carried over: a pending keypad stop confirmation, the screen recorder (its open part is
+closed at the restart; the screen key turns it on again), health warnings (re-evaluated).
+
+Robustness run with the real cameras (stop the service first; it starts its own hub):
+
+```bash
+systemctl --user stop spielberg-hub
+uv run python tools/stress_restart.py --rounds 100      # kill -9 + restart mid-recording
+```
+
+Each round checks that the session is back in `recording` and every camera records again within
+10 s; at the end every clip must be collected, match its sha256 and decode.
 
 ## Hub-recorded cameras: USB webcam and IP camera
 

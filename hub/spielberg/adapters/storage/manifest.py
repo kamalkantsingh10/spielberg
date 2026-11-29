@@ -12,6 +12,12 @@ committed offset and fsynced before the upload route answers. A running SHA-256 
 in memory, so verifying at file.complete doesn't re-read a multi-GB clip (after a hub restart the
 .part is re-hashed once). The upload route runs `append_chunk` in a worker thread; a lock keeps
 the file and hash state consistent with `finish_file` on the event loop.
+
+Hub restart (Story 4.3): next to each manifest, session-state.json holds what the core needs to
+carry on (also atomic). Sessions may live in any folder, so an index of the unfinished session
+folders (`open-sessions.json` in the hub's state dir) is kept up to date from write_manifest: a
+folder joins when its first manifest is written and leaves when the manifest says `done`. At
+start the app reads it with `load_open_sessions` and hands the dicts to the core.
 """
 
 from __future__ import annotations
@@ -21,6 +27,7 @@ import csv
 import hashlib
 import io
 import json
+import logging
 import os
 import threading
 from pathlib import Path
@@ -30,9 +37,13 @@ from ...core.errors import PERMISSION_DENIED, UNSUPPORTED, HubError
 from ...core.ports import SessionDirExists
 from ..protocol_schemas import ProtocolSchemas
 
+log = logging.getLogger("spielberg.storage")
+
 MANIFEST_NAME = "manifest.json"
 CLIPS_NAME = "clips.csv"
 TIMELINE_NAME = "timeline.txt"
+STATE_NAME = "session-state.json"
+INDEX_NAME = "open-sessions.json"
 PART_SUFFIX = ".part"
 _HASH_BLOCK = 4 * 1024 * 1024
 
@@ -46,8 +57,16 @@ class CommitConflict(Exception):
 
 
 class FileStorage:
-    def __init__(self, schemas: ProtocolSchemas) -> None:
+    def __init__(self, schemas: ProtocolSchemas, index_path: Path | None = None) -> None:
+        """index_path: open-sessions.json; None keeps no index (nothing is reloaded at start)."""
         self.schemas = schemas
+        self.index_path = index_path
+        # Why the index couldn't be read (None: fine or simply not there yet); the app then
+        # scans the default session folder instead (scan_open_sessions).
+        self.index_error: str | None = None
+        self._open: list[str] = self._read_index()
+        # Folders whose files couldn't be read at start (OS error): kept in the index.
+        self._unreadable: list[str] = []
         self._lock = threading.Lock()
         # .part path -> (running sha256, bytes it has seen); and the total from its first chunk.
         # Both are dropped when the file is finished (verified or rejected).
@@ -156,6 +175,92 @@ class FileStorage:
     def write_manifest(self, session_dir: str, manifest: dict[str, Any]) -> None:
         self.schemas.validate_manifest(manifest)
         _replace(Path(session_dir) / MANIFEST_NAME, json.dumps(manifest, indent=2) + "\n")
+        is_open = manifest.get("state") != "done"
+        if is_open != (session_dir in self._open):
+            self._set_open(session_dir, is_open)
+
+    def write_state(self, session_dir: str, state: dict[str, Any]) -> None:
+        _replace(Path(session_dir) / STATE_NAME, json.dumps(state, indent=2) + "\n")
+
+    # --- restart: the open-session index -------------------------------------------------------
+
+    def _read_index(self) -> list[str]:
+        if self.index_path is None:
+            return []
+        try:
+            data = json.loads(self.index_path.read_text())
+            dirs = data["sessions"]
+            if not isinstance(dirs, list) or not all(isinstance(d, str) for d in dirs):
+                raise ValueError("sessions is not a list of folders")
+            return list(dirs)
+        except FileNotFoundError:
+            return []  # first start: nothing open yet
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            self.index_error = f"{type(exc).__name__}: {exc}"[:300]
+            log.warning("open-session index unreadable", extra={"path": str(self.index_path),
+                                                                "error": self.index_error})
+            return []
+
+    def scan_open_sessions(self, folder: str) -> list[str]:
+        """Fallback for an unreadable index: every <folder>/*/manifest.json not `done` joins it."""
+        found = []
+        for manifest in sorted(Path(folder).expanduser().glob(f"*/{MANIFEST_NAME}")):
+            try:
+                if json.loads(manifest.read_text()).get("state") != "done":
+                    found.append(str(manifest.parent.resolve()))
+            except (OSError, ValueError, AttributeError):
+                found.append(str(manifest.parent.resolve()))  # named as skipped by the restore
+        self._open = list(dict.fromkeys([*self._open, *found]))
+        return found
+
+    def _set_open(self, session_dir: str, is_open: bool) -> None:
+        dirs = [*self._open, session_dir] if is_open else [d for d in self._open if d != session_dir]
+        self._write_index(dirs)
+        self._open = dirs  # only once it is on disk
+
+    def _write_index(self, dirs: list[str]) -> None:
+        if self.index_path is None:
+            return
+        self.index_path.parent.mkdir(parents=True, exist_ok=True)
+        _replace(self.index_path, json.dumps({"sessions": dirs}, indent=2) + "\n")
+
+    def load_open_sessions(self) -> list[dict[str, Any]]:
+        """Every folder in the index, read for the core's restore: {path, manifest, state,
+        timeline, error}. A folder that can't be read (or whose manifest fails the schema) has
+        `error` set. The index is left as it is until `keep_open` (after the core's restore), so a
+        kill during the restore loses nothing."""
+        out = []
+        if self.index_error is not None:
+            out.append({"path": str(self.index_path), "manifest": None, "state": None, "timeline": None,
+                        "error": f"open-session index unreadable ({self.index_error}); "
+                                 "scanned the default session folder instead"})
+        self._unreadable = []
+        for path in self._open:
+            entry: dict[str, Any] = {"path": path, "manifest": None, "state": None, "timeline": None, "error": None}
+            folder = Path(path)
+            try:
+                manifest = json.loads((folder / MANIFEST_NAME).read_text())
+                self.schemas.validate_manifest(manifest)
+                entry["manifest"] = manifest
+                entry["state"] = json.loads((folder / STATE_NAME).read_text())
+                if not isinstance(entry["state"], dict):
+                    raise ValueError(f"{STATE_NAME} is not an object")
+            except Exception as exc:  # missing, unreadable, corrupt or schema-invalid
+                entry["error"] = f"{type(exc).__name__}: {exc}"[:300]
+                if isinstance(exc, OSError):  # may come back (a disk not mounted yet): kept
+                    self._unreadable.append(path)
+            with contextlib.suppress(OSError):
+                entry["timeline"] = (folder / TIMELINE_NAME).read_text()
+            out.append(entry)
+        return out
+
+    def keep_open(self, session_dirs: list[str]) -> None:
+        """After the restore: the index holds these folders plus the ones whose files couldn't be
+        read (OS error); folders skipped as corrupt drop out."""
+        dirs = list(dict.fromkeys([*session_dirs, *self._unreadable]))
+        self._write_index(dirs)
+        self._open = dirs
+        self.index_error = None
 
     def write_clips(self, session_dir: str, columns: list[str], rows: list[dict[str, str]]) -> None:
         buf = io.StringIO()

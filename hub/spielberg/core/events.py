@@ -64,6 +64,9 @@ SCREEN_STARTED = "screen.started"
 SCREEN_STOPPED = "screen.stopped"
 SCREEN_FAILED = "screen.failed"
 
+# Hub restart (Story 4.3): the first event after a start that found unfinished sessions.
+HUB_RESTARTED = "hub.restarted"  # {reloaded: [session_id], skipped: [{path, reason}], rebooted: [session_id]}
+
 
 @dataclass(frozen=True)
 class Event:
@@ -77,16 +80,19 @@ class Event:
 
 
 class EventLog:
-    """Append-only, seq starts at 1 and increases by 1. Kept in memory for the process lifetime."""
+    """Append-only, seq starts at `first_seq` and increases by 1. Kept in memory for the process
+    lifetime. The hub starts it at its wall-clock ms, so seqs keep increasing across restarts
+    and an agent's old cursor still sees every new event (Story 4.3)."""
 
-    def __init__(self, clock: Clock, on_append: Callable[[Event], None] | None = None) -> None:
+    def __init__(self, clock: Clock, on_append: Callable[[Event], None] | None = None, first_seq: int = 1) -> None:
         self._clock = clock
         self._events: list[Event] = []
         self._on_append = on_append
+        self._first_seq = first_seq
 
     @property
     def last_seq(self) -> int:
-        return self._events[-1].seq if self._events else 0
+        return self._events[-1].seq if self._events else self._first_seq - 1
 
     def append(self, type: str, **data: Any) -> Event:
         event = Event(seq=self.last_seq + 1, hub_ns=self._clock.monotonic_ns(), type=type, data=data)
@@ -97,7 +103,5 @@ class EventLog:
 
     def since(self, since_seq: int = 0) -> list[Event]:
         """Events with seq > since_seq, in order."""
-        if since_seq < 0:
-            since_seq = 0
-        # seq == index + 1, so slicing is exact.
-        return self._events[since_seq:]
+        # seq == first_seq + index, so slicing is exact; a cursor from before this start sees all.
+        return self._events[max(0, since_seq - (self._first_seq - 1)):]

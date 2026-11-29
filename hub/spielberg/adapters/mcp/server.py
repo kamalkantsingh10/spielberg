@@ -71,6 +71,8 @@ def build_mcp(
         """Return hub events with seq greater than since_seq, in order.
 
         Pass the last_seq of the previous call to get only new events. 0 returns everything.
+        Seqs keep increasing across hub restarts (each run starts at its wall-clock ms), so an
+        old cursor still works; after a restart the first event is hub.restarted.
         """
         return {"events": [e.to_dict() for e in events.since(since_seq)], "last_seq": events.last_seq}
 

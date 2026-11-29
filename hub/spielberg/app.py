@@ -9,9 +9,12 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 import logging
+import os
 import shutil
 import signal
+import time
 from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
@@ -98,6 +101,46 @@ def _make_screen(config: HubConfig) -> tuple[ScreenRecorder | None, str]:
         return None, f"{type(exc).__name__}: {exc}"
 
 
+def _boot_id() -> str | None:
+    """This OS boot's id: CLOCK_MONOTONIC (the hub clock) is only comparable within one boot."""
+    try:
+        return Path("/proc/sys/kernel/random/boot_id").read_text().strip() or None
+    except OSError:
+        return None
+
+
+def default_state_dir() -> Path:
+    """$XDG_STATE_HOME/spielberg (default ~/.local/state/spielberg): the open-session index."""
+    return Path(os.environ.get("XDG_STATE_HOME") or "~/.local/state").expanduser() / "spielberg"
+
+
+SEQ_GAP = 1_000_000_000  # room for one run's events: the next run starts at least this far on
+
+
+def next_first_seq(state_dir: Path) -> int:
+    """This run's first event seq: the wall-clock ms, but never below the previous run's start
+    plus SEQ_GAP (a clock stepped back must not reuse seqs). Kept in <state_dir>/event-seq.json."""
+    path = state_dir / "event-seq.json"
+    seq = time.time_ns() // 1_000_000
+    try:
+        seq = max(seq, int(json.loads(path.read_text())["first_seq"]) + SEQ_GAP)
+    except FileNotFoundError:
+        pass
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        log.warning("event-seq.json unreadable; seqs start at the wall clock", extra={"error": repr(exc)})
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(".event-seq.json.tmp")
+        with open(tmp, "w") as f:
+            json.dump({"first_seq": seq}, f)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    except OSError as exc:
+        log.warning("cannot keep event-seq.json", extra={"error": repr(exc)})
+    return seq
+
+
 def _disk_free(path: str) -> tuple[int | None, str | None]:
     """Free bytes of the filesystem holding `path` (its nearest existing parent), or None and why."""
     p = Path(path).expanduser()
@@ -118,14 +161,17 @@ class Hub:
     hardware: bool = True
     keypad: Keypad | None = None
     screen: ScreenRecorder | None = None
+    state_dir: Path | None = None  # default: default_state_dir()
 
     def __post_init__(self) -> None:
         self.clock = MonotonicClock()
-        self.events = EventLog(self.clock, on_append=_log_event)
+        self.state_dir = self.state_dir or default_state_dir()
+        # Seqs keep increasing across restarts (Story 4.3): see next_first_seq.
+        self.events = EventLog(self.clock, on_append=_log_event, first_seq=next_first_seq(self.state_dir))
         self.registry = DeviceRegistry(self.clock, self.events, hub_version=__version__)
         self.schemas = ProtocolSchemas()
         self.nodes = NodeEndpoint(self.registry, self.schemas, command_timeout_s=self.config.command_timeout_s)
-        self.storage = FileStorage(self.schemas)
+        self.storage = FileStorage(self.schemas, index_path=self.state_dir / "open-sessions.json")
         keypad_detail = "keypad disabled (hardware=False)"
         if self.keypad is None and self.hardware:
             self.keypad, keypad_detail = _make_keypad(self.config, self.clock)
@@ -148,6 +194,7 @@ class Hub:
             stop_confirm_s=self.config.keypad.stop_confirm_s,
             health=self.config.health.thresholds(),
             local_cameras=[c.label for c in self.config.cameras],
+            boot_id=_boot_id(),
         )
         if self.keypad is None:
             self.sessions.keypad["detail"] = keypad_detail
@@ -214,6 +261,7 @@ class Hub:
                 "protocol_dir": str(self.schemas.dir),
             },
         )
+        self.restore_sessions()  # before the node port takes a hello
         tasks = [
             asyncio.create_task(_serve(self.node_server), name="node-server"),
             asyncio.create_task(_serve(self.mcp_server), name="mcp-server"),
@@ -273,6 +321,19 @@ class Hub:
         if failures or not self.started:
             raise SystemExit(1)
         log.info("hub stopped")
+
+    def restore_sessions(self) -> dict[str, Any]:
+        """Reload every unfinished session (Story 4.3): read the index and each folder's files,
+        let the core carry them on, then keep exactly those in the index."""
+        if self.storage.index_error is not None:
+            found = self.storage.scan_open_sessions(str(self.config.default_session_dir))
+            log.warning("open-session index unreadable; scanned the default session folder",
+                        extra={"error": self.storage.index_error, "found": found})
+        result = self.sessions.restore(self.storage.load_open_sessions())
+        self.storage.keep_open(result["open_paths"])
+        if result["reloaded"] or result["skipped"]:
+            log.info("sessions reloaded after a restart", extra={k: result[k] for k in ("reloaded", "skipped", "rebooted")})
+        return result
 
     def _session_disk_path(self) -> str:
         """The folder the hub writes sessions to now: the latest unfinished session's, else the default."""

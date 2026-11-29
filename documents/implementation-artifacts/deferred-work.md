@@ -54,3 +54,12 @@
 - source_spec: `documents/implementation-artifacts/spec-4-1-health-status-and-warnings.md`
   summary: Measure the hub disk right at create_session for the new session's folder instead of reusing the last periodic reading (up to check_interval_s old).
   evidence: A session folder on another filesystem is judged on the wrong disk for up to 60 s at create.
+- source_spec: `documents/implementation-artifacts/spec-4-3-hub-recovers-from-restart.md`
+  summary: After a reboot, date open clips' ends from a periodically saved "last alive" time (not the last event), and mark in the manifest where hub_ns switches boots.
+  evidence: `_end_rebooted` uses the largest known hub_ns, so a long clip with no events gets a near-zero duration in clips.csv; later state entries use the new boot's clock.
+- source_spec: `documents/implementation-artifacts/spec-4-3-hub-recovers-from-restart.md`
+  summary: Persist "end estimated" for parts closed by a restart (manifest schema field), and check the screen mp4 is finalised after a kill before marking it collected.
+  evidence: The flag lives only in the part.ended event; a SIGKILLed screen recorder may leave an mp4 without a moov.
+- source_spec: `documents/implementation-artifacts/spec-4-3-hub-recovers-from-restart.md`
+  summary: Flag (health/warning) a phone that keeps recording an ended or rebooted session, and handle a camera that reconnects recording a different session.
+  evidence: Only node.orphan_recording is logged; collection can't reach done until someone stops it.
