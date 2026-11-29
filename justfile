@@ -23,7 +23,7 @@ restart:
 # is the hub running, and which cameras are connected?
 status:
     @systemctl --user is-active spielberg-hub || true
-    @cd hub && env -u PYTHONPATH uv run python tools/list_devices.py 2>/dev/null | python3 -c "import json,sys; [print(' ', d['label'], 'connected' if d['connected'] else 'offline') for d in json.load(sys.stdin)['list_devices']['devices']]" || echo "  (hub not reachable)"
+    @cd hub && env -u PYTHONPATH uv run python tools/list_devices.py 2>/dev/null | python3 -c "import json,sys; [print(' ', d['label'], 'connected' if d['connected'] else 'offline') for d in json.load(sys.stdin)['list_devices']['devices']]" 2>/dev/null || echo "  (hub not reachable)"
 
 # follow the hub's log
 log:
