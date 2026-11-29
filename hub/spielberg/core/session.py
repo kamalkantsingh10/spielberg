@@ -186,6 +186,12 @@ class Part:
     failed: str | None = None
     verifying: bool = False  # a file.complete is being checked off the event loop
     auto_retries: int = 0
+    # Story 4.5: bytes of a hand-copied file (USB) adopted as this upload's start (0: none).
+    # Kept in session-state.json, not in the manifest.
+    adopted: int = 0
+    # Asked for (collect.request sent to the connected camera) and no failure since: only such
+    # parts count toward a stall (a failed one waits for a retry or collect_files).
+    awaiting: bool = False
 
     @property
     def open(self) -> bool:
@@ -389,6 +395,7 @@ class SessionService:
         health: HealthThresholds | None = None,
         local_cameras: Iterable[str] = (),
         boot_id: str | None = None,
+        stall_after_s: float = 120.0,
     ) -> None:
         self._clock = clock
         self._wall = wall
@@ -457,6 +464,13 @@ class SessionService:
         self._local_cameras = frozenset(local_cameras)
         self.hub_disk: dict[str, Any] = {"path": None, "free_bytes": None, "error": "not measured yet",
                                          "hub_ns": None}
+        # Collection stalls (Story 4.5): per node_id, the hub_ns of its last upload activity (a
+        # HEAD, a committed chunk, a collected file) while it has files pending, and since when a
+        # stalled one has been flagged (collect.stalled).
+        self._stall_after_ns = int(stall_after_s * 1e9)
+        # Both keyed by (session_id, node_id).
+        self._upload_seen: dict[tuple[str, str], int] = {}
+        self._stalled: dict[tuple[str, str], int] = {}
         registry.set_node_event_sink(self.on_node_event)
         registry.set_node_ready_sink(self.on_node_ready)
         registry.add_node_disconnect_sink(self._on_node_disconnect)
@@ -1239,8 +1253,9 @@ class SessionService:
             if p.failed is not None:
                 entry["failed"] = p.failed
             pending.append(entry)
+        stalled = self._stalled_labels(s)
         return {"session_id": s.session_id, "state": s.state.value, "pending": pending,
-                "collected": sum(1 for p in s.parts if p.collected)}
+                "collected": sum(1 for p in s.parts if p.collected), "stalled": stalled}
 
     async def _start_collection(self, s: Session, reason: str, node_id: str | None = None,
                                 actor: str = "hub") -> list[dict[str, Any]]:
@@ -1267,6 +1282,9 @@ class SessionService:
         if device is None or not device.connected:
             result = self._offline(parts[0].label, "collect.request")
         else:
+            self._upload_seen[(s.session_id, nid)] = self._clock.monotonic_ns()  # the stall clock starts here
+            for p in parts:
+                p.awaiting = True
             result = await self._command(device, "collect.request", {"session_id": s.session_id, "files": files})
         result["files"] = [f["filename"] for f in files]
         self._events.append(ev.COLLECT_REQUESTED, session_id=s.session_id, node_id=nid, label=parts[0].label,
@@ -1320,6 +1338,92 @@ class SessionService:
             return None
         return (s.path, part.collected)
 
+    async def prepare_upload(self, session_id: str, filename: str) -> int | None:
+        """The upload routes' HEAD (Story 4.5): the node is about to (re)start this file. Counts as
+        upload activity, and a copy of a pending file in the folder (USB) is adopted as its
+        committed bytes, or moved aside when it is larger than the clip. Returns the committed
+        bytes to answer instead of the storage's (0 while a copy is still being written), or None."""
+        s = self.sessions.get(session_id)
+        part = s.find_part(None, filename) if s is not None else None
+        if s is None or part is None or part.node_id == SCREEN:
+            return None
+        self.note_upload_progress(session_id, filename)
+        if part.collected or part.verifying:
+            return None
+        result = await asyncio.to_thread(self._storage.adopt_copy, s.path, filename, part.bytes, part.collected)
+        if result is None:
+            return None
+        if "settling" in result:
+            return 0
+        async with self._exclusive("upload"):
+            body = {"session_id": s.session_id, "node_id": part.node_id, "label": part.label, "filename": filename}
+            if "adopted" in result:
+                if part.collected or part.verifying:
+                    return None  # verified meanwhile (it was a plain upload left in place)
+                part.adopted = int(result["adopted"])
+                self._events.append(ev.FILE_ADOPTED, **body, bytes=part.adopted, expected_bytes=part.bytes)
+            else:
+                reason = f"copy in the folder is larger than the clip ({result['bytes']} > {part.bytes} bytes)"
+                if not part.collected:
+                    part.failed = reason
+                self._events.append(ev.FILE_VERIFY_FAILED, **body, reason=reason, kept=result["kept"])
+            self._save(s)
+        return None
+
+    def note_upload_progress(self, session_id: str, filename: str) -> None:
+        """A committed chunk (or a HEAD) for this file: its camera's collection is moving."""
+        s = self.sessions.get(session_id)
+        part = s.find_part(None, filename) if s is not None else None
+        if s is not None and part is not None and part.node_id != SCREEN:
+            self._upload_moved(s, part.node_id)
+
+    def _stalled_labels(self, s: Session) -> list[str]:
+        return sorted({p.label for p in s.pending() if (s.session_id, p.node_id) in self._stalled})
+
+    def _upload_moved(self, s: Session, nid: str) -> None:
+        key = (s.session_id, nid)
+        now = self._upload_seen[key] = self._clock.monotonic_ns()
+        since = self._stalled.pop(key, None)
+        if since is not None:
+            device = self._registry.get(nid)
+            self._events.append(ev.COLLECT_RESUMED, session_id=s.session_id, node_id=nid,
+                                device=device.label if device else nid, stalled_s=round((now - since) / 1e9))
+
+    def _forget_stalls(self, nid: str) -> None:
+        """A camera went offline or reconnected: its stall clocks restart (no offline time counted)."""
+        for key in [k for k in (*self._upload_seen, *self._stalled) if k[1] == nid]:
+            self._upload_seen.pop(key, None)
+            self._stalled.pop(key, None)
+
+    def check_stalls(self) -> None:
+        """Story 4.5: a connected camera with files it was asked for in a collecting session and no
+        upload activity for stall_after_s is flagged once (collect.stalled; get_status `stalled`),
+        e.g. an iPhone app sent to the background. It clears (collect.resumed) when bytes move
+        again; going offline or reconnecting resets it. Failed parts (waiting for a retry or
+        collect_files) and the screen never count."""
+        now = self._clock.monotonic_ns()
+        pending: dict[tuple[str, str], int] = {}
+        for s in self.sessions.values():
+            if s.state is State.COLLECTING:
+                for p in s.pending():
+                    if p.awaiting and not p.verifying:
+                        key = (s.session_id, p.node_id)
+                        pending[key] = pending.get(key, 0) + 1
+        for key in list({*self._upload_seen, *self._stalled}):
+            device = self._registry.get(key[1])
+            if key not in pending or device is None or not device.connected:
+                self._upload_seen.pop(key, None)
+                self._stalled.pop(key, None)
+        for key, n in pending.items():
+            device = self._registry.get(key[1])
+            if device is None or not device.connected:
+                continue
+            seen = self._upload_seen.setdefault(key, now)
+            if key not in self._stalled and now - seen >= self._stall_after_ns:
+                self._stalled[key] = seen
+                self._events.append(ev.COLLECT_STALLED, session_id=key[0], node_id=key[1], device=device.label,
+                                    pending=n, since_s=round((now - seen) / 1e9))
+
     def _on_file_event(self, device: Device, msg: dict[str, Any], wall: str) -> None:
         mtype, filename = msg["type"], msg["filename"]
         body = {k: v for k, v in msg.items() if k not in ENVELOPE_KEYS}
@@ -1330,7 +1434,7 @@ class SessionService:
                                 reason="unknown session" if s is None else "not a part of this device", **body)
             return
         if mtype == "file.failed":
-            part.failed = msg["reason"]
+            part.failed, part.awaiting = msg["reason"], False
             self._events.append(ev.FILE_FAILED, node_id=device.node_id, label=device.label, **body)
             self._schedule_retry(s, part)
             return
@@ -1356,14 +1460,24 @@ class SessionService:
         async with self._exclusive("file.complete"):
             part.verifying = False
             if problem is not None:
-                part.failed = problem
+                part.failed = str(problem)
+                part.awaiting = False
+                kept = getattr(problem, "kept", None)
                 self._events.append(ev.FILE_VERIFY_FAILED, node_id=device.node_id, label=device.label,
-                                    reason=problem, **body)
+                                    reason=part.failed, **body, **({"kept": kept} if kept else {}))
+                if kept and part.adopted:
+                    # The hand copy was moved aside: ask for the file again at once (from 0).
+                    part.adopted = 0
+                    self._save(s)
+                    self._collect_later(s, part.node_id, "usb_mismatch")
+                    return
                 self._schedule_retry(s, part)
                 return
             part.collected, part.sha256, part.bytes, part.collected_wall = True, msg["sha256"], msg["bytes"], wall
             part.failed = None
-            self._events.append(ev.FILE_COLLECTED, node_id=device.node_id, label=device.label, **body)
+            via = {"via": "usb", "adopted_bytes": part.adopted} if part.adopted else {"via": "upload"}
+            self._events.append(ev.FILE_COLLECTED, node_id=device.node_id, label=device.label, **body, **via)
+            self._upload_moved(s, part.node_id)
             self._maybe_done(s)
             self._save(s)
 
@@ -1501,6 +1615,7 @@ class SessionService:
                 "manifest_error": s.manifest_error,
                 "pending_files": len(s.pending()),
                 "collected_files": sum(1 for p in s.parts if p.collected),
+                "stalled": self._stalled_labels(s),
                 "user_hold": s.user_hold,
                 "resume_live": [s.devices[n].label for n in s.resume_live],
                 "pending_restart": [s.devices[n].label for n in s.pending_restart],
@@ -1531,6 +1646,7 @@ class SessionService:
             self.hub_disk = {"path": path, "free_bytes": free_bytes, "error": error,
                              "hub_ns": self._clock.monotonic_ns()}
         self.check_health()
+        self.check_stalls()
 
     def _on_node_disconnect(self, device: Device) -> None:
         """A camera went offline: its timeline line, and its warnings clear (it is no longer judged).
@@ -1539,6 +1655,7 @@ class SessionService:
         nid = device.node_id
         now = device.last_disconnected_hub_ns or self._clock.monotonic_ns()
         self._offline_since[nid] = now
+        self._forget_stalls(nid)
         s = self.session
         if s is not None and s.state in OPEN_STATES:
             open_parts = [p for p in s.parts if p.open and p.node_id == nid]
@@ -1648,6 +1765,7 @@ class SessionService:
             "resume_auto_stop": {nid: list(v) for nid, v in s.resume_auto_stop.items()},
             "screen_clips": s.screen_clips,
             "reboot_closed": sorted(s.reboot_closed),
+            "adopted": {p.filename: p.adopted for p in s.parts if p.adopted and not p.collected},
             "created_wall": s.created_wall.isoformat() if s.created_wall else None,
         }
 
@@ -1756,6 +1874,11 @@ class SessionService:
         s.screen_clips = max(s.screen_clips, int(st.get("screen_clips") or 0))
         s.restored_stems = set(s.clips)
         s.reboot_closed = {f for f in st.get("reboot_closed") or [] if isinstance(f, str)}
+        adopted = st.get("adopted") or {}
+        for p in s.parts:
+            n = adopted.get(p.filename) if isinstance(adopted, dict) else None
+            if type(n) is int and n > 0 and not p.collected:
+                p.adopted = n
         known = s.devices
         s.live = dict.fromkeys(n for n in st.get("live") or [] if n in known)
         s.last_name = {n: v for n, v in (st.get("last_name") or {}).items() if n in known}
@@ -1947,6 +2070,7 @@ class SessionService:
                 ev.NODE_ORPHAN_RECORDING, node_id=device.node_id, label=device.label, recording_state=copy.deepcopy(rs)
             )
         self._reconcile(device)
+        self._forget_stalls(device.node_id)  # back: its stall clock restarts
         self._collect_on_reconnect(device)
         self._restart_on_reconnect(device)
         self._refresh_timelines()

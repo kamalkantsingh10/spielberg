@@ -77,7 +77,10 @@ Poll `get_events(since_seq)` every few seconds during a shoot. The events that m
 | `session.paused` / `session.resumed` | Kamal used the keypad | Follow his lead. |
 | `hub.restarted` | The hub process restarted. The session carried on: phones kept recording, and `webcam`/`ipcam` were restarted as their next clip. | Re-check with `get_status`. Your old `since_seq` still works. |
 | `session.restarted` (with `gave_up: true`) | A camera couldn't be restarted after a restart or resume | Tell Kamal that camera is out. |
-| `file.collected` / state `done` | Clips have arrived in the session folder | — |
+| `file.collected` / state `done` | Clips have arrived in the session folder (`via: usb` when Kamal's hand copy was used) | — |
+| `file.adopted` | Kamal's hand (USB) copy of a clip was found in the session folder; the phone sends only what is missing, then it is checked | — |
+| `collect.stalled` | A connected camera has clips to collect but has uploaded nothing for 2 minutes (`get_status` lists it under `stalled`) | Tell Kamal to bring that phone's app to the front (it uploads only in the foreground). `collect.resumed` follows when it moves again. |
+| `file.verify_failed` with `kept` | A hand-copied clip didn't match (or was too large); it was moved aside as `<file>.mismatch` and the hub asks the phone for it again by itself | Tell Kamal the copy was wrong (nothing is lost). |
 
 ## Good habits
 
@@ -93,5 +96,6 @@ Poll `get_events(since_seq)` every few seconds during a shoot. The events that m
 - **No audio** from `ipcam` or `webcam`. The film's sound comes from `iphone17`'s DJI mic.
 - **`ipcam` zoom is approximate,** and it **zooms back to 1×** whenever the hub restarts.
 - **The `webcam` exposure is fixed for room light.** In strong daylight it may look too bright.
-- **Phones must stay in the foreground** with the app open. A backgrounded app stops recording.
+- **Phones must stay in the foreground** with the app open. A backgrounded app stops recording, and stops uploading.
+- **Wi-Fi collection is slow** (40-50 GB per phone for a long shoot). Kamal can copy clips into the session folder by USB under the exact file names from the manifest; once a copy has been untouched for 10 s, the hub checks it against the phone instead of uploading again. Run `collect_files` afterwards, with the app in the foreground.
 - **Free-account iOS apps expire 7 days after install.** A `SIGNING_EXPIRING` warning means Kamal must reinstall soon.

@@ -249,9 +249,18 @@ def format_timeline(session_id: str, path: str, created_wall: datetime, created_
             key = (d["node_id"], d["filename"])
             b.clips.add(key)
             b.collected.add(key)
-            b.add(e.hub_ns, "⬆", f"collected {b.collected_text()}", f"{d['filename']} ({d.get('label')})")
+            usb = ", USB copy" if d.get("via") == "usb" else ""
+            b.add(e.hub_ns, "⬆", f"collected {b.collected_text()}", f"{d['filename']} ({d.get('label')}{usb})")
+        elif t == ev.FILE_ADOPTED:
+            b.add(e.hub_ns, "⬆", "USB copy found", f"{d.get('filename')}: {d.get('bytes')} of {d.get('expected_bytes')} bytes")
+        elif t == ev.COLLECT_STALLED:
+            b.add(e.hub_ns, "⚠", "collection stalled",
+                  f"{d.get('device')}: {d.get('pending')} file(s), no progress for {d.get('since_s')} s")
+        elif t == ev.COLLECT_RESUMED:
+            b.add(e.hub_ns, "⬆", "collection resumed", f"{d.get('device')} (after {d.get('stalled_s')} s)")
         elif t == ev.FILE_VERIFY_FAILED:
-            b.add(e.hub_ns, "⚠", "verify failed", f"{d.get('filename')}: {d.get('reason')}")
+            kept = f"  kept as {d['kept']}" if d.get("kept") else ""
+            b.add(e.hub_ns, "⚠", "verify failed", f"{d.get('filename')}: {d.get('reason')}{kept}")
         elif t == ev.FILE_FAILED:
             b.add(e.hub_ns, "⚠", "upload failed", f"{d.get('filename')}: {d.get('reason')}")
         elif t == ev.MANIFEST_WRITE_FAILED:

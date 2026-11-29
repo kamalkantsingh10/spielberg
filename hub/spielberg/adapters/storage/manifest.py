@@ -13,6 +13,11 @@ in memory, so verifying at file.complete doesn't re-read a multi-GB clip (after 
 .part is re-hashed once). The upload route runs `append_chunk` in a worker thread; a lock keeps
 the file and hash state consistent with `finish_file` on the event loop.
 
+USB copies (Story 4.5): a clip file copied into the session folder by hand is adopted at the
+node's HEAD (adopt_copy: renamed to its .part) once it hasn't changed for COPY_SETTLE_S, so only
+what is missing is uploaded and it is verified like any upload. A file that fails the check
+(copied or uploaded) is moved aside to <filename>.mismatch, never deleted.
+
 Hub restart (Story 4.3): next to each manifest, session-state.json holds what the core needs to
 carry on (also atomic). Sessions may live in any folder, so an index of the unfinished session
 folders (`open-sessions.json` in the hub's state dir) is kept up to date from write_manifest: a
@@ -30,6 +35,7 @@ import json
 import logging
 import os
 import threading
+import time
 from pathlib import Path
 from typing import Any
 
@@ -45,7 +51,10 @@ TIMELINE_NAME = "timeline.txt"
 STATE_NAME = "session-state.json"
 INDEX_NAME = "open-sessions.json"
 PART_SUFFIX = ".part"
+MISMATCH_SUFFIX = ".mismatch"
 _HASH_BLOCK = 4 * 1024 * 1024
+# A copy modified more recently than this may still be being written: not adopted yet.
+COPY_SETTLE_S = 10.0
 
 
 class CommitConflict(Exception):
@@ -54,6 +63,18 @@ class CommitConflict(Exception):
     def __init__(self, committed: int) -> None:
         super().__init__(f"committed bytes are {committed}")
         self.committed = committed
+
+
+class VerifyProblem(str):
+    """finish_file's reason for a failed check; `kept` names the file moved aside (or None)."""
+
+    kept: str | None = None
+
+
+def _problem(reason: str, kept: Path | None = None) -> VerifyProblem:
+    p = VerifyProblem(reason)
+    p.kept = kept.name if kept is not None else None
+    return p
 
 
 class FileStorage:
@@ -72,6 +93,9 @@ class FileStorage:
         # Both are dropped when the file is finished (verified or rejected).
         self._hashers: dict[Path, tuple[Any, int]] = {}
         self._totals: dict[Path, int] = {}
+        # Story 4.5: final files this process verified (never adopted or moved aside again; the
+        # core also passes `collected`, which survives a restart).
+        self._verified: set[Path] = set()
 
     # --- clip uploads ---------------------------------------------------------------------------
 
@@ -83,6 +107,32 @@ class FileStorage:
                 return final.stat().st_size
             part = final.with_name(filename + PART_SUFFIX)
             return part.stat().st_size if part.exists() else 0
+
+    def adopt_copy(self, session_dir: str, filename: str, expected_bytes: int | None,
+                   collected: bool = False) -> dict[str, Any] | None:
+        """Story 4.5: a not-yet-collected clip whose <filename> sits in the folder without a .part
+        (copied in by hand, e.g. over USB) becomes the upload's committed bytes: it is renamed to
+        <filename>.part (same folder, atomic) and the upload resumes from its size. One larger than
+        the clip (expected_bytes, from part.ended) is moved aside to <filename>.mismatch. One
+        modified in the last COPY_SETTLE_S may still be copying: left alone for now.
+        Returns {"adopted": bytes}, {"kept": name, "bytes": size}, {"settling": bytes} (answer 0
+        committed bytes until a later HEAD) or None (nothing to adopt)."""
+        final = Path(session_dir) / filename
+        part = final.with_name(filename + PART_SUFFIX)
+        with self._lock:
+            if collected or final in self._verified or part.exists() or not final.is_file():
+                return None
+            st = final.stat()
+            if time.time() - st.st_mtime < COPY_SETTLE_S:
+                return {"settling": st.st_size}
+            if expected_bytes is not None and st.st_size > expected_bytes:
+                kept = _move_aside(final)
+                return {"kept": kept.name, "bytes": st.st_size}
+            os.replace(final, part)
+            _fsync_dir(part.parent)
+            self._hashers.pop(part, None)
+            self._totals.pop(part, None)
+            return {"adopted": st.st_size}
 
     def append_chunk(self, session_dir: str, filename: str, start: int, data: bytes,
                      total: int | None = None) -> int:
@@ -124,16 +174,26 @@ class FileStorage:
             return committed + len(data)
 
     def finish_file(self, session_dir: str, filename: str, nbytes: int, sha256: str) -> str | None:
+        """A failed check never deletes anything: the file is moved aside to <filename>.mismatch
+        (-2, -3 ...; it may hold bytes copied in by hand) and the reason's `kept` names it."""
         final = Path(session_dir) / filename
         part = final.with_name(filename + PART_SUFFIX)
         with self._lock:
             if final.exists() and not part.exists():
-                # Already in place (e.g. a repeated file.complete): check it, never delete it.
+                # Already in place: a crash after the rename, or a copy that arrived after the
+                # node's HEAD. Check it; on a mismatch move it aside (unless this process verified it).
                 size = final.stat().st_size
                 if size != nbytes:
-                    return f"size mismatch: {filename} has {size} bytes, node reported {nbytes}"
-                digest = _hash_file(final).hexdigest()
-                return None if digest == sha256 else f"sha256 mismatch: {filename} is {digest}"
+                    problem = f"size mismatch: {filename} has {size} bytes, node reported {nbytes}"
+                else:
+                    digest = _hash_file(final).hexdigest()
+                    if digest == sha256:
+                        self._verified.add(final)
+                        return None
+                    problem = f"sha256 mismatch: {filename} is {digest}"
+                if final in self._verified:
+                    return problem
+                return _problem(problem, _move_aside(final))
             if final.exists():
                 return f"{filename} already exists next to its .part; left both alone"
             if not part.exists():
@@ -144,14 +204,15 @@ class FileStorage:
             hasher, seen = self._hashers.pop(part, (None, -1))
             self._totals.pop(part, None)
             if size != nbytes:
-                part.unlink(missing_ok=True)
-                return f"size mismatch: hub has {size} bytes, node reported {nbytes}"
-            digest = (hasher if hasher is not None and seen == size else _hash_file(part)).hexdigest()
-            if digest != sha256:
-                part.unlink(missing_ok=True)
-                return f"sha256 mismatch: hub computed {digest}, node reported {sha256}"
+                problem = f"size mismatch: hub has {size} bytes, node reported {nbytes}"
+            else:
+                digest = (hasher if hasher is not None and seen == size else _hash_file(part)).hexdigest()
+                problem = None if digest == sha256 else f"sha256 mismatch: hub computed {digest}, node reported {sha256}"
+            if problem is not None:
+                return _problem(problem, _move_aside(part, final))
             os.replace(part, final)
             _fsync_dir(final.parent)
+            self._verified.add(final)
             return None
 
     # --- manifest + clips.csv -------------------------------------------------------------------
@@ -286,6 +347,20 @@ def _replace(target: Path, data: str) -> None:
         tmp.unlink(missing_ok=True)
         raise
     _fsync_dir(target.parent)
+
+
+def _move_aside(path: Path, final: Path | None = None) -> Path:
+    """Rename path to <final>.mismatch (final defaults to path), or .mismatch-2, -3 ... when that
+    is taken: nothing is ever overwritten or deleted."""
+    base = final or path
+    target = base.with_name(base.name + MISMATCH_SUFFIX)
+    n = 2
+    while target.exists():
+        target = base.with_name(f"{base.name}{MISMATCH_SUFFIX}-{n}")
+        n += 1
+    os.replace(path, target)
+    _fsync_dir(target.parent)
+    return target
 
 
 def _fsync_dir(path: Path) -> None:

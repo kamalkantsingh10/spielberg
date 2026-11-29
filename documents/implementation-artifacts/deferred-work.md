@@ -69,3 +69,6 @@
 - source_spec: `documents/implementation-artifacts/spec-4-4-long-recordings-split-into-parts.md`
   summary: Test that [[camera]] part_max_s from hub.toml reaches the camera backend.
   evidence: Only config parsing is tested; app.py's assignment is not.
+- source_spec: `documents/implementation-artifacts/spec-4-5-uploads-resume-and-usb-copies.md`
+  summary: A manual "accept this copy" path (tool) for a clip the phone lost or can no longer upload (app expired), verified another way or on Kamal's say-so.
+  evidence: Adoption only completes on the phone's own file.complete sha256, so such a clip stays pending forever.

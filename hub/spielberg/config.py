@@ -43,6 +43,10 @@ snapshot_timeout_s = 5
 # After end_session, collect every clip into the session folder by itself (collect_files retries).
 auto_collect = true
 
+# A camera with clips still to collect that uploads nothing for this long is reported as
+# collect.stalled (e.g. the iPhone app went to the background: bring it to the front).
+stall_after_s = 120
+
 # Optional (defaults shown). The USB keypad and the screen recorder.
 # [keypad]
 # vid = "1189"
@@ -157,6 +161,7 @@ class HubConfig:
     heartbeat_s: float = 5.0
     offline_after_s: float = 15.0
     auto_collect: bool = True
+    stall_after_s: float = 120.0
     path: Path | None = None
     keypad: KeypadConfig = field(default_factory=KeypadConfig)
     screen: ScreenConfig = field(default_factory=ScreenConfig)
@@ -212,6 +217,7 @@ def load_config(path: Path | None = None) -> HubConfig:
         heartbeat_s=heartbeat,
         offline_after_s=offline_after,
         auto_collect=auto_collect,
+        stall_after_s=_seconds(data.get("stall_after_s", defaults.stall_after_s), path, "stall_after_s"),
         path=path,
         keypad=_keypad(data.get("keypad", {}), path),
         screen=_screen(data.get("screen", {}), path),

@@ -63,8 +63,18 @@ class Storage(Protocol):
     def finish_file(self, session_dir: str, filename: str, nbytes: int, sha256: str) -> str | None:
         """Verify an uploaded clip (Story 1.7): <filename>.part must have exactly nbytes bytes and
         that SHA-256 (lower-case hex). On success rename it to <filename> and return None. On a
-        mismatch delete the .part (a retry starts from 0) and return the reason. Never deletes
+        mismatch move it aside to <filename>.mismatch (never deleted: it may hold a hand copy; a
+        retry starts from 0) and return the reason, whose `kept` names that file. Never deletes
         a verified <filename>."""
+        ...
+
+    def adopt_copy(self, session_dir: str, filename: str, expected_bytes: int | None,
+                   collected: bool = False) -> dict[str, Any] | None:
+        """Story 4.5: a not-yet-collected clip copied into the folder by hand (<filename> without a
+        .part) becomes the upload's committed bytes. Returns {"adopted": bytes}; {"kept": name,
+        "bytes": size} when it is larger than expected_bytes (moved aside to .mismatch);
+        {"settling": bytes} when it changed in the last 10 s (still copying: 0 committed for now);
+        or None. A `collected` file is never touched."""
         ...
 
 

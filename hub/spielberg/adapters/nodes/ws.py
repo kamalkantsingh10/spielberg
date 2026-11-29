@@ -112,7 +112,16 @@ class NodeEndpoint:
         assert self.storage is not None
         try:
             if request.method == "HEAD":
-                committed = await asyncio.to_thread(self.storage.committed_bytes, session_dir, filename)
+                assert self.sessions is not None
+                # Story 4.5: a copy of the clip in the folder (USB) is adopted here, or moved aside.
+                # Adoption trouble never fails the HEAD: the storage's committed bytes still answer.
+                override = None
+                try:
+                    override = await self.sessions.prepare_upload(session_id, filename)
+                except Exception as exc:
+                    log.warning("clip upload: adopting a copy failed", extra={**where, "error": repr(exc)[:300]})
+                committed = (override if override is not None else
+                             await asyncio.to_thread(self.storage.committed_bytes, session_dir, filename))
                 return Response(status_code=200, headers={COMMITTED_HEADER: str(committed)})
             status, committed = await self._put_chunk(request, session_dir, filename, collected)
         except ClientDisconnect:
@@ -128,6 +137,8 @@ class NodeEndpoint:
             return Response(status_code=507, headers=headers)
         if status == 204:
             log.debug("clip chunk committed", extra={**where, "committed": committed})
+            assert self.sessions is not None
+            self.sessions.note_upload_progress(session_id, filename)
         else:
             log.warning("clip upload rejected", extra={**where, "status": status, "committed": committed})
         headers = {COMMITTED_HEADER: str(committed)} if committed is not None else {}

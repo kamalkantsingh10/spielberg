@@ -29,7 +29,7 @@
 # - Dev moves story to 'review', then runs code-review (fresh context, different LLM recommended)
 # - Retrospective appends its action items to action_items; the status view surfaces open ones
 generated: 11-28-2026 00:36
-last_updated: 11-29-2026 19:39
+last_updated: 11-29-2026 19:58
 project: spielberg
 project_key: NOKEY
 tracking_system: file-system
@@ -65,7 +65,7 @@ development_status:
   4-2-recording-survives-a-wi-fi-drop: review
   4-3-the-hub-recovers-from-a-restart-mid-session: review
   4-4-long-recordings-split-into-parts-safely: review
-  4-5-uploads-resume-and-usb-copies-count: backlog
+  4-5-uploads-resume-and-usb-copies-count: review
   epic-4-retrospective: optional
 
   epic-5: dropped  # Kamal 2026-11-29: not needed; the first real shoot is the rehearsal

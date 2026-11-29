@@ -117,8 +117,17 @@ Content-Length: 8388608
 - `204 No Content`: the chunk is committed. The response carries the new `X-Committed-Bytes`.
 - After its last chunk the node sends `file.complete {session_id, filename, bytes, sha256}` on
   the WebSocket. The hub checks `bytes` against the `.part` size and `sha256` against its
-  content, then renames `.part` to `<filename>`. A mismatch deletes the `.part` (event
-  `file.verify_failed`); the next `collect_files` uploads it again from 0.
+  content, then renames `.part` to `<filename>`. A mismatch moves the `.part` aside to
+  `<filename>.mismatch` (never deleted; event `file.verify_failed {kept}`); the next request
+  uploads it again from 0.
+- **Copies made by hand (Story 4.5, hub-side only):** if `<filename>` is already in the session
+  folder without a `.part` and the hub hasn't collected it (copied in over USB, under the exact
+  file name), the `HEAD` adopts it once it has been unchanged for 10 s (before that the `HEAD`
+  answers 0: it may still be copying): the hub renames it to `<filename>.part` and answers its
+  size as `X-Committed-Bytes`. The node then uploads only what is missing (nothing for a full copy)
+  and sends `file.complete` as usual. A copy larger than the clip's `part.ended` bytes, or one
+  that fails the size/hash check, is moved aside to `<filename>.mismatch` (never deleted) and
+  the upload starts again from 0. Nodes need no change.
 - A 0-byte file has no chunks: the node sends `file.complete` with `bytes: 0` straight away.
 
 | Status | When |

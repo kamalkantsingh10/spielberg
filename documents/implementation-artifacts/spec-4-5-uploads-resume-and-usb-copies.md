@@ -2,7 +2,8 @@
 title: 'Story 4.5: Uploads resume, and USB copies count'
 type: 'feature'
 created: '2026-11-29'
-status: 'draft'
+status: 'done'
+baseline_commit: '7525cc79c624f72b764e0386ec280d257efc62a4'
 route: 'dispatch'
 review_loop_iteration: 0
 context: ['{project-root}/documents/implementation-artifacts/epic-4-context.md', '{project-root}/protocol/http.md']
@@ -47,10 +48,10 @@ context: ['{project-root}/documents/implementation-artifacts/epic-4-context.md',
 ## Tasks & Acceptance
 
 **Execution:**
-- [ ] `adapters/storage/manifest.py` + upload routes -- adopt copied files, move mismatches aside, `via: usb` -- USB copies
-- [ ] `core/session.py`, `core/events.py`, `config.py`, `app.py` -- stall detection and status -- tell the agent
-- [ ] `hub/tests/test_usb_adopt.py` -- every matrix row with the fake node's uploader -- matrix
-- [ ] `hub/README.md`, `protocol/http.md`, `documents/cameraman-agent-guide.md` -- document adoption (how to copy: into the session folder under the exact file name) and `collect.stalled`
+- [x] `adapters/storage/manifest.py` + upload routes -- adopt copied files, move mismatches aside, `via: usb` -- USB copies
+- [x] `core/session.py`, `core/events.py`, `config.py`, `app.py` -- stall detection and status -- tell the agent
+- [x] `hub/tests/test_usb_adopt.py` -- every matrix row with the fake node's uploader -- matrix
+- [x] `hub/README.md`, `protocol/http.md`, `documents/cameraman-agent-guide.md` -- document adoption (how to copy: into the session folder under the exact file name) and `collect.stalled`
 
 **Acceptance Criteria:**
 - Given a real hub, a finished session with local-camera clips, and those clips copied by hand into the session folder (one full, one truncated, one corrupted), when collection runs, then the full one is adopted without re-upload, the truncated one is completed by upload, the corrupted one is kept as `.mismatch` and re-uploaded, and the session reaches `done` with every sha256 verified.
@@ -64,3 +65,20 @@ context: ['{project-root}/documents/implementation-artifacts/epic-4-context.md',
 
 - Checkpoint 1 auto-approved per Kamal's standing instruction (2026-11-28).
 - Decided without asking: adoption via the existing HEAD/committed-bytes path (no protocol change); stall flagged hub-side from upload progress instead of an iOS app-state message (no app change); 120 s stall threshold.
+
+## Review Triage Log
+
+| # | Finding (layer) | Verdict | Evidence | Route |
+|---|---|---|---|---|
+| 1 | A hand copy can still be deleted: `_adopted.discard` before the verdict, an exception resets `part.adopted`, crash between rename and save, `_verified` lost on restart moves a verified final aside (blind x2, edge x4, VG) | high | read `finish_file`, `_finish`, restore | patch: never unlink a mismatching file, always move aside; never touch a final the core has collected |
+| 2 | A copy still being written is adopted at the HEAD (blind, edge) | medium | `adopt_copy` adopts any file present | patch: skip files modified in the last few seconds |
+| 3 | `prepare_upload` mutates parts outside the session lock; an adoption OSError fails the HEAD (blind) | medium | read | patch |
+| 4 | Stall: stale clock across collections, stalled kept after reconnect, permanently failed parts counted, SCREEN in `_upload_seen`; events lack session_id (blind, edge x3) | medium/low | read | patch |
+| 5 | Timeline lacks file.adopted/collect.stalled/resumed; "kept as" printed twice (blind, VG) | low | `_problem` text + `kept` | patch |
+| 6 | After a mismatched adopted copy the upload does not restart by itself; a manual collect_files finished it (real run 2026-11-29) | medium | session stayed collecting until collect_files | patch: re-request once automatically |
+| 7 | Tests: adopted flag through a real restart; exception path keeps the copy; stall clock reset on reconnect; HEAD for a collected file after restart; one assertion that can't fail; restore `adopted` type check (VG, blind, edge) | gap | grep | patch |
+| 8 | Docs: guide lacks file.adopted; collect_files failed reason and stalled key; stall checked only every check_interval_s; stale "older sessions not reloaded" README paragraph (blind, implementer) | low | read | patch |
+| 9 | No way to accept a correct USB copy if the phone lost the clip or the app expired (blind) | medium | adoption needs the phone's sha | defer (new capability) |
+
+- Real acceptance run (2026-11-29, webcam, auto_collect off): full copy adopted without upload (via usb), truncated copy completed by upload, both byte-identical to the camera's clip; a real corrupted copy (bytes flipped in the video data) failed verification and was kept as `.mismatch`; the session reached `done` after a manual collect_files (auto re-request added in review).
+- After review fixes: 319 hub tests; real rerun (webcam, auto_collect off): full copy adopted (via usb), truncated copy completed, really corrupted copy kept as .mismatch then re-uploaded automatically; session done, all three byte-identical to the camera's clips.

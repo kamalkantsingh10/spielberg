@@ -28,6 +28,7 @@ On first start it writes `~/.config/spielberg/hub.toml` with the defaults:
 | `heartbeat_s`, `offline_after_s` | `5`, `15` | Phone link heartbeat (Story 4.2): the hub pings each phone every `heartbeat_s` and drops one that hasn't answered within `offline_after_s` (must be larger), so a phone that fell off Wi-Fi is offline within 15 s instead of hanging "connected". |
 | `snapshot_timeout_s` | `5` | How long `get_snapshot` waits for the phone's JPEG upload before `DEVICE_OFFLINE` "snapshot timed out" |
 | `auto_collect` | `true` | After `end_session`, collect every clip into the session folder by itself (`ended -> collecting -> done`); `false` waits for `collect_files` |
+| `stall_after_s` | `120` | A connected camera with clips still to collect that uploads nothing for this long logs `collect.stalled` once (Story 4.5), e.g. the iPhone app went to the background |
 
 Logs are JSON lines on stdout. Flags: `--config PATH`, `--no-mdns`.
 
@@ -123,10 +124,10 @@ With the fake node (`tools/fake_node.py`) the tile shows its tiny grey 16×9 fra
 | `stop_recording(devices=None)` | Stops those cameras. The session stays `recording` with an empty live set, so markers still work. While `paused` it takes those cameras out of the set the keypad resume restarts. With no session recording, `stop_recording([label])` stops a phone that reported an orphan recording (event `node.orphan_recording`) |
 | `add_marker(text)` | `{text, hub_ns}`, only while `recording` or `paused` |
 | `end_session()` | Stops every live camera and the screen, then `ended` (also from `paused`). From `armed` it cancels the session: nothing was recorded, so it goes straight to `done` (history `armed, ended, done`), with or without `auto_collect`. Otherwise, with `auto_collect` it then moves to `collecting` and sends each camera `collect.request` for its clips (result `collect: [{device, ok, files} \| {device, error, files}]`); the session is `done` when every clip is in the folder, verified |
-| `collect_files(session_id=None)` | Re-sends `collect.request` for the clips of that session (default: the latest) that aren't collected yet; starts the collection of an `ended` session. Returns `{session_id, state, pending: [{device, filename, failed?}], collected, requests}`; `failed` is the last reason (`missing on the phone`, `sha256 mismatch ...`). `INVALID_STATE` while the session is open, `UNSUPPORTED` for an unknown id |
+| `collect_files(session_id=None)` | Re-sends `collect.request` for the clips of that session (default: the latest) that aren't collected yet; starts the collection of an `ended` session. Returns `{session_id, state, pending: [{device, filename, failed?}], collected, stalled, requests}`; `failed` is the last reason (`missing on the phone`, `sha256 mismatch ...`, `copy in the folder is larger than the clip ...`); `stalled` lists cameras whose collection is stuck (Story 4.5). `INVALID_STATE` while the session is open, `UNSUPPORTED` for an unknown id |
 | `configure_camera(device, lens=None, zoom=None, zoom_duration_s=1.0, focus_lock=None, exposure_lock=None, white_balance_lock=None, width=None, height=None, fps=None, codec=None)` | Lens, zoom, locks and/or format on one camera; only the fields given change. `lens` is a lens id from the report (= zoom to its `zoom_factor`); `zoom` is in user units (0.5 = ultra-wide, 1 = wide); lens or zoom, not both. `zoom_duration_s` is how long the move takes (0 = instant, max 30). Locks: `true` locks, `false` = continuous auto. The format is all four fields or none. Checked against the report first (`UNSUPPORTED`, nothing sent); a format change while that camera records is `INVALID_STATE`. Lens, zoom and locks work mid-recording. Returns `{device, ok, applied}` and records the change in the manifest's `settings_changes` (with a session) and as event `settings.changed` |
 | `get_snapshot(device, max_width=640, quality=0.7)` | One low-res JPEG of what that camera sees (the clip's orientation and zoom), idle or recording, without disturbing the clip. `max_width` 160-1920, `quality` 0.3-0.95. Returns MCP image content (`image/jpeg`) plus text JSON `{device, width, height, bytes, hub_ns, zoom, settings}`; `zoom` is the commanded zoom (during a ramp the frame may lag). Kept in memory only (latest per device, cleared on disconnect), never written to disk; events `snapshot.taken` (no image data) and `snapshot.failed` (`reason`: `timeout`, `refused`, `disconnected`, `rejected_upload` with `status`). Errors: `DEVICE_OFFLINE` (unknown/offline device, a disconnect while waiting, or no upload within `snapshot_timeout_s`: "snapshot timed out"), `UNSUPPORTED` (bad argument), `INVALID_STATE` (the phone's camera isn't ready) |
-| `get_status()` | Session state, live set, segment, `user_hold`, `resume_live` and `pending_restart` (keypad pause/resume), `manifest_error`, `pending_files` / `collected_files`, older sessions still `collecting`, and each device's connection, current clip, settings (format, zoom, locks) and `last_snapshot` `{hub_ns, width, height}` (or null). `screen`: `{label: "screen", state: unavailable\|idle\|recording\|error, available, reason, screen_on, recording: {clip, file, start_hub_ns} \| null, error, codec, container, fps, audio, part_max_s}` (`reason` says why it is unavailable). `keypad`: `{connected, detail, hub_ns}`. Health (Story 4.1): each device's `health` `{battery_pct, charging, free_bytes, thermal_state, audio_route, signing_expires_at, age_s, warnings: [codes]}` (raw values from its latest `health.report`, null = unknown), `hub_disk` `{path, free_bytes, need_bytes, age_s, error, warnings}`, `warnings` `[{code, device, message}]` in force, `session.remaining_s` |
+| `get_status()` | Session state, live set, segment, `user_hold`, `resume_live` and `pending_restart` (keypad pause/resume), `manifest_error`, `pending_files` / `collected_files`, `stalled` (cameras whose collection is stuck, Story 4.5), older sessions still `collecting` (each with `stalled` too), and each device's connection, current clip, settings (format, zoom, locks) and `last_snapshot` `{hub_ns, width, height}` (or null). `screen`: `{label: "screen", state: unavailable\|idle\|recording\|error, available, reason, screen_on, recording: {clip, file, start_hub_ns} \| null, error, codec, container, fps, audio, part_max_s}` (`reason` says why it is unavailable). `keypad`: `{connected, detail, hub_ns}`. Health (Story 4.1): each device's `health` `{battery_pct, charging, free_bytes, thermal_state, audio_route, signing_expires_at, age_s, warnings: [codes]}` (raw values from its latest `health.report`, null = unknown), `hub_disk` `{path, free_bytes, need_bytes, age_s, error, warnings}`, `warnings` `[{code, device, message}]` in force, `session.remaining_s` |
 
 Session calls queue on one lock (they never interleave or fail for being busy), and the
 per-device commands inside a call run concurrently. A camera that ends its clip by itself
@@ -171,7 +172,8 @@ Collection (Story 1.7, `protocol/http.md`): each phone uploads its clips with `H
 bytes) and chunked `PUT` with `Content-Range` into `<filename>.part` (fsynced per chunk), then
 sends `file.complete {bytes, sha256}`. The hub checks size and hash, renames the file into place
 and marks the part `collected: true, sha256, collected_wall` (event `file.collected`); a mismatch
-deletes the `.part` and logs `file.verify_failed` (the next request starts from 0). With
+moves the `.part` aside to `<file>.mismatch` (never deleted; `file.verify_failed {kept}`) and the
+next request starts from 0. With
 `auto_collect`, a `file.failed` or `file.verify_failed` file is requested again after 10, 30 and
 60 s (event `collect.retry`); after that `collect_files` is the retry. A `file.complete` whose
 `bytes` differ from the clip's `part.ended` logs `file.size_mismatch` (the upload is still
@@ -181,9 +183,33 @@ verified size (`part.after_collected`). The
 folder ends flat: `manifest.json`, `clips.csv`, `timeline.txt` and the clips. A phone offline at the end stays
 pending and is asked again when it reconnects. Finished sessions are kept by `session_id` in
 memory, so a new session can be created while an old one still collects, and late part or file
-events land in their own session. After a hub restart the old sessions are not reloaded: their
-uploads get 404 and need a manual copy (or a re-run) for now. The hub never deletes a verified
-file; the phone never deletes its copy.
+events land in their own session. After a hub restart unfinished sessions are reloaded from
+their folders (Story 4.3, below), so their uploads resume where they stopped. The hub never
+deletes a verified file; the phone never deletes its copy.
+
+USB copies (Story 4.5): 40-50 GB per phone is slow over Wi-Fi, so you may copy clips into the
+session folder by hand (from the Mac/Finder, Files app or the local camera folder) **under the
+exact file name the hub gave them** (`<name>_<label>_<NN>.mov`, as listed in `manifest.json`),
+straight into the session folder, before or while it is `collecting`. Copy, then it's picked up:
+a file changed in the last 10 s counts as still copying and is left alone (the `HEAD` answers 0
+for now). At the phone's next `HEAD` after that the hub adopts the copy as the upload's committed
+bytes (renames it to `.part`, event `file.adopted {filename, bytes, expected_bytes}`): a full
+copy needs no upload, a partial one (an interrupted copy) is completed from its size, and either
+way the phone's `file.complete` sha256 is checked as for any upload (`file.collected` with
+`via: usb`). A copy that fails the check is moved aside to `<file>.mismatch` (never deleted;
+`file.verify_failed {kept}`) and the hub asks the camera for that file again at once, from 0. A
+copy larger than the clip is moved aside at the `HEAD` (`collect_files` then shows `failed: "copy
+in the folder is larger than the clip (...)"`) and the upload simply starts from 0. Then run
+`collect_files` (or let `auto_collect` ask) with the phone's app in the foreground.
+
+Stalls: a connected camera with files it was asked for (not failed ones waiting for a retry or
+`collect_files`) and no upload activity (HEAD, chunk, collected file) for `stall_after_s` logs
+one `collect.stalled {session_id, device, pending, since_s}` and is listed in `get_status`
+`session.stalled` / `collecting[].stalled` (and in `collect_files`' result as `stalled`);
+`collect.resumed {session_id, device, stalled_s}` when bytes move again. Going offline or
+reconnecting resets it. The check runs every `[health] check_interval_s` (60 s), so it fires
+up to that long after `stall_after_s`. Usually the iPhone app is in the background: bring it to the front. A
+phone hashing a huge adopted copy before its `file.complete` may also show as stalled for a while.
 
 Try a whole session against a running hub (with the phone or the fake node connected):
 

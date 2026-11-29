@@ -561,3 +561,94 @@ def test_restart_camera_on_another_segment_of_the_session_is_kept(tmp_path):
     [r] = [e.data for e in hub2.events.since(mark) if e.type == ev.NODE_RECONCILED]
     assert r["action"] == "kept" and r["closed"] == ["shot_iphone17_02.mov"]
     assert NODE in s.live and NODE not in s.pending_restart
+
+
+# --- Story 4.5: USB copies and stalls across restarts ---------------------------------------------
+
+def _collecting(tmp_path):
+    iphone, webcam = FakeCamera("iphone17"), FakeCamera("webcam")
+    hub = recording_hub(tmp_path, iphone, webcam)
+    run(hub.svc.stop_recording(None))
+    run(hub.svc.end_session())
+    s = hub.svc.session
+    name = "shot_iphone17_01.mov"
+    return hub, iphone, s, name, iphone.files[(s.session_id, name)]
+
+
+def _copy_in(path: Path, data: bytes) -> None:
+    import os
+    import time
+    path.write_bytes(data)
+    t = time.time() - 60
+    os.utime(path, (t, t))
+
+
+def test_adopted_copy_survives_a_restart_and_a_mismatch_keeps_it(tmp_path):
+    hub, iphone, s, name, data = _collecting(tmp_path)
+    folder = Path(s.path)
+    _copy_in(folder / name, b"wrong" * 10)
+    assert run(hub.svc.prepare_upload(s.session_id, name)) is None  # HEAD
+    assert s.find_part(None, name).adopted == 50 and hub.types().count("file.adopted") == 1
+    assert _state(s.path)["adopted"] == {name: 50}
+
+    hub2 = hub.restart()
+    s2 = hub2.svc.sessions[s.session_id]
+    assert s2.find_part(None, name).adopted == 50
+    assert hub2.storage.committed_bytes(s.path, name) == 50
+    hub2.connect(NODE, iphone)
+    hub2.drain()
+    asked = len([m for m in iphone.received if m["type"] == "collect.request"])
+    _complete(hub2, NODE, s.session_id, name, data)
+    failed = [e.data for e in hub2.events.since(0) if e.type == "file.verify_failed"]
+    assert failed[-1]["kept"] == f"{name}.mismatch" and "kept" not in failed[-1]["reason"]
+    assert (folder / f"{name}.mismatch").read_bytes() == b"wrong" * 10
+    assert s2.find_part(None, name).adopted == 0
+    hub2.drain()  # asked again at once, without auto-retry delays
+    assert len([m for m in iphone.received if m["type"] == "collect.request"]) == asked + 1
+
+
+def test_verify_exception_keeps_the_adopted_copy(tmp_path):
+    hub, _iphone, s, name, data = _collecting(tmp_path)
+    _copy_in(Path(s.path) / name, data)
+    run(hub.svc.prepare_upload(s.session_id, name))
+
+    def boom(*a, **k):
+        raise OSError("disk went away")
+    hub.storage.finish_file = boom
+    _complete(hub, NODE, s.session_id, name, data)
+    part = s.find_part(None, name)
+    assert not part.collected and part.adopted == len(data)
+    assert (Path(s.path) / (name + ".part")).read_bytes() == data
+
+
+def test_head_for_a_collected_file_after_a_restart_leaves_it(tmp_path):
+    hub, _iphone, s, name, data = _collecting(tmp_path)
+    hub.storage.append_chunk(s.path, name, 0, data, total=len(data))
+    _complete(hub, NODE, s.session_id, name, data)
+    assert s.find_part(None, name).collected
+    hub2 = hub.restart()
+    final = Path(s.path) / name
+    import os
+    import time
+    t = time.time() - 60
+    os.utime(final, (t, t))
+    assert run(hub2.svc.prepare_upload(s.session_id, name)) is None
+    assert final.read_bytes() == data and not final.with_name(name + ".part").exists()
+    assert "file.adopted" not in hub2.types()
+
+
+def test_stall_is_flagged_once_and_clears_on_reconnect(tmp_path):
+    hub, iphone, s, name, _data = _collecting(tmp_path)
+    assert s.find_part(None, name).awaiting
+    hub.clock.now += int(121e9)
+    hub.svc.check_stalls()
+    hub.svc.check_stalls()
+    stalled = [e.data for e in hub.events.since(0) if e.type == "collect.stalled"]
+    assert sorted((e["device"], e["session_id"]) for e in stalled) == [("iphone17", s.session_id),
+                                                                       ("webcam", s.session_id)]
+    assert hub.svc.status()["session"]["stalled"] == ["iphone17", "webcam"]
+    hub.link.conns[NODE].closed()
+    hub.connect(NODE, iphone)
+    assert hub.svc.status()["session"]["stalled"] == ["webcam"]
+    hub.svc.check_stalls()  # the clock restarted at the reconnect: no offline time counted
+    assert hub.types().count("collect.stalled") == 2

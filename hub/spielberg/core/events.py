@@ -54,6 +54,18 @@ FILE_FAILED = "file.failed"
 FILE_UNMATCHED = "file.unmatched"
 FILE_SIZE_MISMATCH = "file.size_mismatch"
 COLLECT_RETRY = "collect.retry"
+# USB copies and stalls (Story 4.5).
+# file.adopted {session_id, node_id, label, filename, bytes, expected_bytes}: a copy of a pending
+#   clip found in the session folder (copied in by hand) counts as its committed bytes; the node
+#   uploads only the rest, then it is verified as usual (file.collected via usb, or
+#   file.verify_failed {kept: <file>.mismatch}). file.collected carries via: upload | usb.
+# collect.stalled {session_id, node_id, device, pending, since_s}: a connected camera with files it
+#   was asked for (not failed) made no upload progress for stall_after_s (e.g. the iPhone app is
+#   in the background); once. Going offline or reconnecting resets it.
+# collect.resumed {session_id, node_id, device, stalled_s}: its bytes move again.
+FILE_ADOPTED = "file.adopted"
+COLLECT_STALLED = "collect.stalled"
+COLLECT_RESUMED = "collect.resumed"
 PART_AFTER_COLLECTED = "part.after_collected"
 
 # Health (Story 4.1): edge-triggered, once when a warning starts and once when it clears.

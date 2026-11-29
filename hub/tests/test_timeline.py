@@ -243,3 +243,22 @@ def test_reconciled_lines_per_action():
         "14:35:44  ↺ iphone17 back       still recording: stopped (session paused)   (offline 3.4 s)",
         "14:35:54  ↺ iphone17 back       not recording",
     ]
+
+
+def test_usb_copy_and_stall_lines():
+    cam = {"node_id": NODE, "label": "iphone17"}
+    f = "shoot_iphone17_01.mov"
+    events = seq(
+        (1, "session.state", S(trigger="collect", before="ended", after="collecting", actor="hub")),
+        (2, "file.adopted", S(**cam, filename=f, bytes=10, expected_bytes=10)),
+        (3, "file.verify_failed", S(**cam, filename=f, reason="sha256 mismatch", kept=f + ".mismatch")),
+        (4, "collect.stalled", S(node_id=NODE, device="iphone17", pending=1, since_s=120)),
+        (5, "collect.resumed", S(node_id=NODE, device="iphone17", stalled_s=130)),
+        (6, "file.collected", S(**cam, filename=f, via="usb", adopted_bytes=10)),
+    )
+    text = "\n".join(format_timeline(SID, PATH, WALL, T0, events))
+    assert "USB copy found" in text and f"{f}: 10 of 10 bytes" in text
+    assert text.count("kept as") == 1 and f"kept as {f}.mismatch" in text
+    assert "collection stalled" in text and "iphone17: 1 file(s), no progress for 120 s" in text
+    assert "collection resumed" in text and "iphone17 (after 130 s)" in text
+    assert f"{f} (iphone17, USB copy)" in text

@@ -187,6 +187,7 @@ class Hub:
             scheduler=AsyncioScheduler(),
             default_folder=str(self.config.default_session_dir),
             auto_collect=self.config.auto_collect,
+            stall_after_s=self.config.stall_after_s,
             screen=self.screen, screen_part_max_s=sc.part_max_s, screen_info=screen_info,
             screen_unavailable=screen_reason,
             keypad_actions=self.config.keypad.actions,
